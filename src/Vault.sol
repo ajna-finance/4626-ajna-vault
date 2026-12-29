@@ -44,6 +44,7 @@ contract Vault is IVault, ERC4626 {
     uint256                     public bufferLps;
     mapping(uint256 => uint256) public lps;                   // (bucketIndex => lps)
     uint256                     public removedCollateralValue;
+    uint256                     public maxForfeitWorth;
 
 
     // MODIFIERS
@@ -134,7 +135,6 @@ contract Vault is IVault, ERC4626 {
      * @notice Mint shares from the vault
      * @param shares The amount of shares to mint in 18 decimals
      * @param receiver The address to receive the shares
-     * @return The amount of shares received
      */
     function mint(uint256 shares, address receiver) public override lock notPaused returns (uint256) {
         POOL.updateInterest();
@@ -240,7 +240,6 @@ contract Vault is IVault, ERC4626 {
         // Mint shares to the receiver
         _mint(receiver, shares);
 
-        // Emit the deposit event with original asset amount in underlying decimals
         emit Deposit(caller, receiver, assets, shares);
     }
 
@@ -293,19 +292,27 @@ contract Vault is IVault, ERC4626 {
         emit MoveFromBuffer(msg.sender, address(POOL), _toIndex, _wad);
     }
 
-    function drain(uint256 _bucket) external lock notPaused {
+    function markForWithdrawal(uint256 _index) external lock notPaused {
         if (!AUTH.isAdminOrKeeper(msg.sender)) revert NotAuthorized();
 
-        uint256 _lps = lps[_bucket];
-        (uint256 _newLps, /* depositTime */) = POOL.lenderInfo(_bucket, address(this));
+        POOL.markForWithdrawal(address(this), _index);
+    }
 
-        if (_newLps >= _lps) return;
+    function setMaxForfeitWorth(uint256 _maxForfeitWorth) external {
+        if (!AUTH.isAdmin(msg.sender)) revert NotAuthorized();
 
-        lps[_bucket] = _newLps;
-        if (_newLps == 0) {
-            AVL.removeBucket(buckets, bucketsIndex, _bucket);
-        }
-        emit Drain(msg.sender, _bucket, _lps, _newLps);
+        maxForfeitWorth = _maxForfeitWorth;
+        emit MaxForfeitWorthSet(_maxForfeitWorth);
+    }
+
+    function forfeitExit(uint256 index) external lock notPaused returns (uint256 lp, uint256 worth) {
+        if (!AUTH.isAdminOrKeeper(msg.sender)) revert NotAuthorized();
+
+        uint256 cap = maxForfeitWorth;
+        if (cap == 0 || lpToValue(index) > cap) revert ForfeitCapExceeded();
+
+        (lp, worth) = POOL.forfeitExit(index, cap);
+        if (lp != 0) _wash(address(POOL), index, lp);
     }
 
     function moveToBuffer(uint256 _fromIndex, uint256 _wad) external lock notPaused {
@@ -378,11 +385,8 @@ contract Vault is IVault, ERC4626 {
     }
 
     function lpToValue(uint256 _bucket) public view returns (uint256) {
-        uint256 _lps = lps[_bucket];
-        (uint256 _newLps, /* depositTime */) = POOL.lenderInfo(_bucket, address(this));
-
-        if (_newLps < _lps) _lps = _newLps;
-        return AVL.lpToValue(INFO, POOL, _bucket, _lps);
+        (,,, uint256 liveWorth, uint256 fundedWorth) = INFO.lenderPosition(address(POOL), _bucket, address(this));
+        return liveWorth + fundedWorth;
     }
 
     function paused() public view returns (bool) {
@@ -427,6 +431,7 @@ contract Vault is IVault, ERC4626 {
         if (_paused()) return 0;
 
         uint256 maxAssets = maxDeposit(receiver);
+        if (maxAssets == type(uint256).max) return super.maxMint(receiver);
         // use super.previewDeposit to get the max shares without the toll
         return maxAssets == 0 ? 0 : super.previewDeposit(maxAssets);
     }
@@ -447,32 +452,24 @@ contract Vault is IVault, ERC4626 {
     }
 
     function previewDeposit(uint256 assets) public view override returns (uint256) {
-        if (_paused()) return 0;
-
         (, uint256 netAssets) = _getFee(AUTH.toll(), assets);
 
         return super.previewDeposit(netAssets);
     }
 
     function previewMint(uint256 shares) public view override returns (uint256) {
-        if (_paused()) return 0;
-
         uint256 assetsWithToll = _getAssetsWithFee(AUTH.toll(), super.previewMint(shares));
 
         return assetsWithToll;
     }
 
     function previewWithdraw(uint256 assets) public view override returns (uint256) {
-        if (_paused()) return 0;
-
         uint256 grossAssets = _getAssetsWithFee(AUTH.tax(), assets);
 
         return super.previewWithdraw(grossAssets);
     }
 
     function previewRedeem(uint256 shares) public view override returns (uint256) {
-        if (_paused()) return 0;
-
         uint256 grossAssets = super.previewRedeem(shares);
         (, uint256 netAssets) = _getFee(AUTH.tax(), grossAssets);
 

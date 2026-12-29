@@ -242,6 +242,13 @@ contract VaultDeployTest is Test {
         assertGt(bufferAddress.code.length, 0, "Buffer should have code deployed");
     }
 
+    function test_canReadExampleConfig() public view {
+        string memory config = vm.readFile("config/vault-config.example.json");
+        assertTrue(vm.keyExistsJson(config, ".pool"));
+        assertTrue(vm.keyExistsJson(config, ".sage"));
+        assertTrue(vm.keyExistsJson(config, ".asset"));
+    }
+
     function _setupMocksForConfig(address poolAddr, address assetAddr) internal {
         // Mock the pool's quoteTokenAddress to return the asset
         vm.mockCall(

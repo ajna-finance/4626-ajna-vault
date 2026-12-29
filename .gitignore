@@ -1,3 +1,5 @@
+.DS_Store
+
 # Compiler files
 cache/
 out/
@@ -9,3 +11,10 @@ out/
 
 # Dotenv file
 .env
+
+# Local agent instructions, reviews, and Ajna context
+/AGENTS.md
+/AJNA_V2_SYSTEM_CONTEXT.md
+/AJNA_V3_SYSTEM_CONTEXT.md
+.solidity-auditor/
+reviews/

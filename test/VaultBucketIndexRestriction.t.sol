@@ -7,11 +7,10 @@
 pragma solidity ^0.8.18;
 
 import "./Vault.base.t.sol";
-import {AjnaVaultLibrary as AVL} from "../src/AjnaVaultLibrary.sol";
+import {BucketIndexOutOfBounds} from "ajna-core/libraries/helpers/PoolHelper.sol";
 
 contract VaultBucketIndexRestrictionTest is VaultBaseTest {
     
-    // Helper function to mock bucket info for both local and fork tests
     function _mockBucketInfo(
         address _pool,
         uint256 _bucket,
@@ -31,7 +30,6 @@ contract VaultBucketIndexRestrictionTest is VaultBaseTest {
                 _quoteToken, // quoteToken
                 _collateral, // collateral  
                 _bucketLP,   // bucketLP
-                0,           // scale
                 0            // exchangeRate
             )
         );
@@ -303,72 +301,41 @@ contract VaultBucketIndexRestrictionTest is VaultBaseTest {
             );
         }
         
+        if (!shouldRevert && bucketIndex == 4000) {
+            vm.expectRevert(IPoolErrors.MoveToSameIndex.selector);
+        }
         vm.prank(keeper);
         vault.move(4000, bucketIndex, 1 ether);
         
-        // If we reach here and shouldn't have reverted, the test passes
-        if (!shouldRevert) {
-            assertTrue(true, "Move succeeded as expected");
-        }
+        if (!shouldRevert && bucketIndex != 4000) _assertLps(bucketIndex, 1 ether);
     }
     
-    // Test for live fork - uses real pool data
-    function test_bucketIndexRestrictionOnFork() public onlyLiveFork {
-        // Setup: deposit funds
-        deal(vault.asset(), alice, 100 ether);
+    function test_poolIndexBoundariesAndPriceOne() public {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
-        
-        // Move some funds to a known bucket
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
-        vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 10 ether);
-        
-        console.log("HTP index:", htpIndex);
-        
-        // Test 1: Set minimum bucket index above HTP (stricter - higher price)
-        uint256 minIndex = htpIndex > 100 ? htpIndex - 100 : 1;
+        (uint256 price,,,,) = info.bucketInfo(address(pool), PRICE_ONE);
+        assertEq(price, WAD);
+        vm.startPrank(keeper);
+        vm.expectRevert(IPoolErrors.InvalidIndex.selector);
+        vault.moveFromBuffer(0, 10 ether);
+        vm.expectRevert(BucketIndexOutOfBounds.selector);
+        vault.moveFromBuffer(7389, 10 ether);
+        vault.moveFromBuffer(1, 10 ether);
+        vault.moveFromBuffer(7388, 10 ether);
+        vm.stopPrank();
+        _assertLps(1, 10 ether);
+        _assertLps(7388, 10 ether);
+
         vm.prank(admin);
-        auth.setMinBucketIndex(minIndex);
-        
-        console.log("Set min bucket index to:", minIndex);
-        
-        // Try to move to a bucket below minimum (should fail)
-        uint256 lowIndex = minIndex > 50 ? minIndex - 50 : minIndex - 1;
-        if (lowIndex < minIndex && lowIndex > 0) {
-            // Mock a safe LP bucket at the low index
-            _mockBucketInfo(address(pool), lowIndex, 5_000_000, 1 ether, 0);
-            
-            vm.expectRevert(
-                abi.encodeWithSelector(
-                    IVault.BucketIndexTooLow.selector,
-                    address(pool),
-                    lowIndex,
-                    minIndex
-                )
-            );
-            vm.prank(keeper);
-            vault.move(htpIndex, lowIndex, 1 ether);
-            
-            console.log("Move to low index", lowIndex, "failed as expected");
-        }
-        
-        // Clear mocks for real data test
-        vm.clearMockedCalls();
-        
-        // Test 2: Move to a valid bucket (at or above minimum)
-        uint256 validIndex = htpIndex + 100;
-        (,,,uint256 validBucketLP,,) = info.bucketInfo(address(pool), validIndex);
-        
-        console.log("Valid index", validIndex, "LP:", validBucketLP);
-        
-        if (validBucketLP == 0 || validBucketLP > 1_000_000) {
-            vm.prank(keeper);
-            vault.move(htpIndex, validIndex, 1 ether);
-            console.log("Move to valid index", validIndex, "succeeded");
-        } else {
-            console.log("Valid index has dangerous LP, skipping move test");
-        }
+        auth.setMinBucketIndex(PRICE_ONE);
+        vm.startPrank(keeper);
+        vm.expectRevert(abi.encodeWithSelector(IVault.BucketIndexTooLow.selector, address(pool), PRICE_ONE - 1, PRICE_ONE));
+        vault.move(1, PRICE_ONE - 1, 10 ether);
+        vault.move(1, PRICE_ONE, 10 ether);
+        vm.stopPrank();
+        _assertLps(1, 0);
+        _assertLps(PRICE_ONE, 10 ether);
+        assertEq(vault.totalAssets(), 100 ether);
     }
 
     event MinBucketIndexSet(uint256 newMinBucketIndex);

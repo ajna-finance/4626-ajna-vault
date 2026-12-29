@@ -8,34 +8,14 @@ pragma solidity ^0.8.18;
 
 import {PoolMock} from "./PoolMock.sol";
 contract SageMock {
-    uint256 public constant WAD = 1e18;
+    function bucketInfo(address _pool, uint256 _bucket) external view returns (uint256, uint256, uint256, uint256, uint256) {
+        PoolMock pool = PoolMock(_pool);
+        return (1e18, pool.bucketAssets(_bucket), 0, pool.bucketLps(_bucket), 0);
+    }
 
-    constructor() {}
-
-    function bucketInfo(address _pool, uint256 _bucket) external view returns (uint256, uint256, uint256, uint256, uint256, uint256) {
-        uint256 bucketLP = PoolMock(_pool).bucketLps(_bucket);
-        uint256 bucketAssets = PoolMock(_pool).bucketAssets(_bucket);
-        
-        return (
-            1e18,        // price
-            bucketAssets, // quoteToken - should be bucket-specific assets, not global total
-            0,           // collateral
-            bucketLP,    // bucketLP
-            0,           // scale
-            0            // exchangeRate
-        );
+    function lenderPosition(address _pool, uint256 _bucket, address) external view returns (uint256, bool, uint256, uint256, uint256) {
+        PoolMock pool = PoolMock(_pool);
+        uint256 lp = pool.bucketLps(_bucket);
+        return (lp, false, lp, pool.bucketAssets(_bucket), 0);
     }
-    function depositFeeRate(address /* _pool */) external pure returns (uint256) {
-        return WAD * 10 / 10000;
-    }
-    function htp(address _pool) external view returns (uint256) {}
-    function lpToQuoteToken(address _pool, uint256 _lp, uint256 _index) external view returns (uint256) {}
-    function lup(address /* _pool */) external pure returns (uint256) {
-        return 1161400082895345507;
-    }
-    function lupIndex(address /* _pool */) external pure returns (uint256) {
-        return 4126;
-    }
-    function poolLoansInfo(address _pool) external view returns (uint256) {}
-    function priceToIndex(uint256 _price) external view returns (uint256) {}
 }

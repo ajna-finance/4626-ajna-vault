@@ -160,7 +160,7 @@ contract VaultBucketManagementTest is VaultBaseTest {
     function test_DustyBucket_PreventionOnWash() public {
         // First create a valid bucket  
         uint256 validAmount = 10 ether;
-        uint256 bucketIndex = info.priceToIndex(info.htp(address(pool)));
+        uint256 bucketIndex = PRICE_ONE;
         vm.prank(keeper);
         vault.moveFromBuffer(bucketIndex, validAmount);
         
@@ -175,6 +175,80 @@ contract VaultBucketManagementTest is VaultBaseTest {
         vm.expectRevert(abi.encodeWithSelector(IVault.DustyBucket.selector, address(pool), bucketIndex));
         vm.prank(keeper);
         vault.moveToBuffer(bucketIndex, removeAmount);
+    }
+
+    function test_mixedPayoutBurnsOnlyAfterBothClaims() public {
+        assertEq(vault.LP_DUST(), 1_000_001);
+        assertEq(auth.bufferRatio(), 0);
+        vm.prank(keeper);
+        vault.moveFromBuffer(PRICE_ONE, 1_000_001);
+        _assertLps(PRICE_ONE, 1_000_001);
+        _borrow(500_001);
+        vm.prank(keeper);
+        vault.markForWithdrawal(PRICE_ONE);
+        _assertLps(PRICE_ONE, 1_000_001);
+        _addCollateral(PRICE_ONE, 500_001);
+        _assertLps(PRICE_ONE, 1_000_001);
+        (bool marked, uint256 cursor, uint256 worth,,, uint256 quote, uint256 collateral) = pool.lenderExit(PRICE_ONE, address(vault));
+        assertTrue(marked);
+        assertEq(worth, 1_000_001);
+        assertEq(quote, 500_000);
+        assertEq(collateral, 500_001);
+
+        uint256 beforeBalance = buffer.total();
+        vm.prank(keeper);
+        vault.moveToBuffer(PRICE_ONE, type(uint256).max);
+        assertEq(buffer.total(), beforeBalance + 500_000);
+        assertEq(IERC20(vault.asset()).balanceOf(address(buffer)), buffer.total());
+        _assertLps(PRICE_ONE, 1_000_001);
+        assertEq(vault.lpToValue(PRICE_ONE), 500_001);
+        assertEq(vault.getBuckets()[0], PRICE_ONE);
+        uint256 afterCursor;
+        (marked, afterCursor, worth,,,,) = pool.lenderExit(PRICE_ONE, address(vault));
+        assertTrue(marked);
+        assertEq(afterCursor, cursor);
+        assertEq(worth, 500_001);
+        (quote, collateral) = info.lenderExitClaimable(address(pool), PRICE_ONE, address(vault));
+        assertEq(quote, 0);
+        assertEq(collateral, 500_001);
+        assertEq(vault.totalAssets(), 500 ether);
+
+        vm.expectEmit(true, false, false, true, address(vault));
+        emit IVault.RecoverCollateral(swapper, PRICE_ONE, 500_001, 1_000_001, 500_001);
+        _recover(swapper, PRICE_ONE, type(uint256).max);
+        assertEq(IERC20(pool.collateralAddress()).balanceOf(swapper), 500_001);
+        assertEq(vault.removedCollateralValue(), 500_001);
+        assertTrue(vault.paused());
+        assertEq(vault.totalAssets(), 500 ether);
+        _assertLps(PRICE_ONE, 0);
+        assertEq(vault.getBuckets().length, 0);
+        (marked,,,,,,) = pool.lenderExit(PRICE_ONE, address(vault));
+        assertFalse(marked);
+    }
+
+    function test_mixedPayoutCollateralFirstAtPool() public {
+        vm.startPrank(bob);
+        IERC20(vault.asset()).approve(address(pool), 1_000_001);
+        pool.addQuoteToken(1_000_001, PRICE_ONE, block.timestamp);
+        vm.stopPrank();
+        _borrow(500_001);
+        vm.prank(bob);
+        pool.markForWithdrawal(bob, PRICE_ONE);
+        _addCollateral(PRICE_ONE, 500_001);
+
+        vm.startPrank(bob);
+        (uint256 gems, uint256 burned) = pool.removeCollateral(type(uint256).max, PRICE_ONE);
+        assertEq(gems, 500_001);
+        assertEq(burned, 0);
+        assertEq(pool.lenderInfo(PRICE_ONE, bob), 1_000_001);
+        (uint256 quote, uint256 collateral) = info.lenderExitClaimable(address(pool), PRICE_ONE, bob);
+        assertEq(quote, 500_000);
+        assertEq(collateral, 0);
+        (quote, burned) = pool.removeQuoteToken(type(uint256).max, PRICE_ONE);
+        vm.stopPrank();
+        assertEq(quote, 500_000);
+        assertEq(burned, 1_000_001);
+        assertEq(pool.lenderInfo(PRICE_ONE, bob), 0);
     }
 
     function test_DustyBucket_AllowCompleteRemoval() public {
@@ -281,25 +355,19 @@ contract VaultBucketManagementTest is VaultBaseTest {
         vm.prank(keeper);
         vault.moveFromBuffer(300, 100 ether);
         
-        // Total assets should remain the same (minus any fees)
         uint256 finalTotal = vault.totalAssets();
         
-        // Allow for small rounding differences or fees
-        assertApproxEqAbs(finalTotal, initialTotal, 1 ether, "Total assets should be preserved");
+        assertEq(finalTotal, initialTotal, "Total assets should be preserved");
     }
 
-    // Test using HTP (Highest Threshold Price) index
-    function test_HTPBucketIndex() public {
-        // Use HTP index which is always valid in both mock and live environments
-        uint256 htpIndex = liveFork ? info.priceToIndex(info.htp(address(pool))) : 2550;
-        
+    function test_priceOneBucketIndex() public {
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE, 50 ether);
         
-        assertTrue(vault.lps(htpIndex) > 0, "HTP bucket should have LPs");
+        assertTrue(vault.lps(PRICE_ONE) > 0, "Bucket should have LPs");
         uint256[] memory buckets = vault.getBuckets();
         assertEq(buckets.length, 1, "Should have 1 bucket");
-        assertEq(buckets[0], htpIndex, "Should be HTP bucket");
+        assertEq(buckets[0], PRICE_ONE, "Unexpected bucket");
     }
 
     // Test removing all buckets and then adding new ones

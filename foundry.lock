@@ -1,0 +1,8 @@
+{
+  "lib/ajna-core": {
+    "rev": "c31e2286e54e68dfc684dd6d2652dc17a89bdeb9"
+  },
+  "lib/forge-std": {
+    "rev": "8bbcf6e3f8f62f419e5429a0bd89331c85c37824"
+  }
+}

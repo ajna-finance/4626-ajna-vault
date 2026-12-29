@@ -1,12 +1,15 @@
 # VaultAuth & IVaultAuth API Reference
-The VaultAuth contract manages role-based access control (admin, swapper, keepers), vault configuration parameters (deposit cap, buffer ratio, fees, bucket limits), and emergency controls (pause/unpause). It also provides functions to query roles, update permissions, and retrieve accrued fees, forming the administrative and policy layer that governs vault operations.
+The [VaultAuth](../src/VaultAuth.sol) contract manages role-based access control (admin, swapper, keepers), vault configuration parameters (deposit cap, buffer ratio, fees, bucket limits), and emergency controls (pause/unpause). It also provides functions to query roles, update permissions, and retrieve accrued fees, forming the administrative and policy layer that governs vault operations.
+
+Read `vault.AUTH()` for the contract address. VaultAuth receives the vault's tolls and taxes in the quote token.
 
 ## Errors
 | Name                   | When it reverts                                                                                                                                      | Impact / Next Steps                                                                                                                                                                |
 | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `NotAuthorized()`      | The caller lacks the required role for the action (e.g., an admin-only, keeper-only, or swapper-only function is called by an unauthorized address). | The transaction is reverted. Verify the caller address, update roles/allowlists if intended (set admin/swapper/keeper), or execute the action from the correct privileged account. |
-| `BufferRatioTooHigh()` | An attempt is made to set `bufferRatio` above the allowed maximum (typically capped at MAX\_BPS = 10,000 = 100%).                                    | The transaction is reverted. Choose a lower ratio within bounds; confirm the contract’s MAX\_BPS/limit and adjust ops tooling and keeper config accordingly.                       |
-| `FeeTooHigh()`         | An attempt is made to set a fee parameter (`toll` for deposits or `tax` for withdrawals) above the allowed maximum.             | The transaction is reverted. Set the fee to a permitted value; update UI/fee disclosures and ensure governance or multisig inputs respect the cap.                                 |
+| `NotAuthorized()`      | The caller of an admin-only function is not the current admin.                                                                                       | Verify the caller against `admin()`.                                                                                                                                               |
+| `BufferRatioTooHigh()` | An attempt is made to set `bufferRatio` above 10,000 basis points (100%).                                                                            | Choose a ratio between 0 and 10,000 basis points.                                                                                                                                  |
+| `FeeTooHigh()`         | An attempt is made to set `toll` or `tax` above 1,000 basis points (10%).                                                                            | Set the fee within the limit and update fee disclosures.                                                                                                                           |
+| `ZeroAddress()`        | `setAdmin` receives the zero address.                                                                                                                | Provide a non-zero admin address.                                                                                                                                                  |
 
 
 ## Events
@@ -16,17 +19,19 @@ The VaultAuth contract manages role-based access control (admin, swapper, keeper
 | `SetSwapper(newSwapper)`               | After the swapper address is updated                               | Trading/swap permissions shift to `newSwapper`. Point keeper/off-chain services to the new swapper and revoke the old one if applicable.                       |
 | `KeeperSet(keeper, isKeeper)`          | When an address is added or removed from the allow-listed keepers  | Keeper can/can’t execute keeper-only actions. Update keeper nodes’ credentials; ensure monitoring alerts reflect the new allowlist.                            |
 | `Paused()`                             | When the contract’s pause flag is enabled by the admin             | State-changing actions gated by `paused` are blocked. Halt automations; investigate reason for pause; communicate status and prepare remediation/unpause plan. |
-| `Unpaused()`                           | When the pause flag is disabled by the admin                       | Gated actions resume. Safely re-enable keeper runs and user flows; verify system health before full throughput.                                                |
+| `Unpaused()`                           | When the pause flag is disabled by the admin                       | Check `vault.paused()` before resuming operations. Positive `removedCollateralValue` keeps the vault paused until settlement.                                  |
 | `DepositCapSet(newDepositCap)`         | After the global deposit cap is changed                            | Maximum total deposits change. Update UI/tooling, alert integrators; if cap lowered near current TVL, disable new deposits accordingly.                        |
 | `BufferRatioSet(newBufferRatio)`       | After the target buffer ratio (bps) is changed                     | Keeper rebalancing and withdrawal liquidity target changes. Update keeper config; re-compute next moves to track the new ratio.                                |
 | `TollSet(newToll)`                     | After the deposit fee (bps) is changed                             | New deposits charged at `newToll`. Update frontends, docs, and fee disclosures; verify accounting reflects the new toll.                                       |
 | `TaxSet(newTax)`                       | After the withdrawal fee (bps) is changed                          | Withdrawals charged at `newTax`. Update UI/estimates and user messaging; confirm vault accounting and reports use the new rate.                                |
-| `MinBucketIndexSet(newMinBucketIndex)` | After the minimum allowed bucket index for keeper moves is changed | Keeper movement is restricted to indices ≥ `newMinBucketIndex`. Update keeper policy/config; validate that planned moves comply.                               |
+| `MinBucketIndexSet(newMinBucketIndex)` | After the minimum allowed bucket index for keeper moves is changed | The floor applies to new destinations. Existing positions below the floor can still be reduced.                                                                |
+
+VaultAuth emits the events in [IVaultAuth](../src/interfaces/IVaultAuth.sol) from its own address. The vault emits `MaxForfeitWorthSet` separately.
 
 
 ## Modifiers
 
-- `onlyAdmin()`
+- `onlyAdmin()` - Requires the caller to match `admin()`.
 
 ## Functions
 
@@ -47,7 +52,7 @@ The VaultAuth contract manages role-based access control (admin, swapper, keeper
 * Outputs:
     * `bool` - `true` if the account is the current swapper, `false` otherwise.
 * Notes:
-    * Swapper role is used for functions requiring token swaps or rebalancing authority.
+    * The swapper can recover collateral and return quote for settlement.
     * Does not change state; read-only query
 
 ### `function isKeeper(address account) external view returns (bool)`
@@ -58,6 +63,8 @@ The VaultAuth contract manages role-based access control (admin, swapper, keeper
     * `bool` - `true` if the account is an active keeper, `false` otherwise.
 * Notes:
     * Keeper addresses are allowed to perform maintenance actions such as moving liquidity between buffer and buckets.
+    * Keepers can irrevocably mark the vault’s full position in a bucket for withdrawal.
+    * When the admin sets a positive `maxForfeitWorth` on the [vault](Vault_API.md#capped-forfeiture), keepers can relinquish eligible marks within that limit on each call. Only the admin can change the limit.
     * Read-only query; does not alter state.
 
 ### `function isAdminOrKeeper(address account) external view returns (bool)`
@@ -98,7 +105,7 @@ The VaultAuth contract manages role-based access control (admin, swapper, keeper
     * Emits a `SetSwapper` event upon success.
 * Notes:
     * Callable only by the admin.
-    * Grants the swapper role authority to execute swap-related or liquidity movement functions where `isAdminOrSwapper` checks are enforced.
+    * The designated swapper and the admin can call `recoverCollateral` and `returnQuoteToken` on the vault.
 
 ### `function setKeeper(address _keeper, bool _isKeeper) external onlyAdmin`
 * Purpose: Adds or removes a keeper address for the vault.
@@ -119,10 +126,12 @@ The VaultAuth contract manages role-based access control (admin, swapper, keeper
     * Emits a `Paused` event upon success.
 * Notes:
     * Callable only by the admin.
+    * The manual pause blocks deposits, mints, withdrawals, redemptions, moves, marking, forfeiture and collateral recovery.
+    * The admin or swapper can still return quote. The admin can still change the forfeiture cap on the vault.
     * Used as an emergency safeguard against unexpected conditions or exploits.
 
 ### `function unpause() external onlyAdmin`
-* Purpose: Reactivates the vault after being paused, restoring normal operations such as deposits, withdrawals, and rebalancing.
+* Purpose: Clears the admin pause. Normal operations resume once `removedCollateralValue` is also zero.
 * Inputs:
     * None.
 * Outputs:
@@ -143,7 +152,7 @@ The VaultAuth contract manages role-based access control (admin, swapper, keeper
     * Useful for risk management and staged growth control.
 
 ### `function setBufferRatio(uint256 _bufferRatio) external onlyAdmin`
-* Purpose: Updates the buffer ratio, defining what percentage of total assets must be held in the vault’s buffer instead of being deployed into buckets.
+* Purpose: Updates the buffer ratio, defining the target percentage of total assets held in the vault’s buffer.
 * Inputs:
     * `uint256 _bufferRatio` - new ratio expressed in basis points.
 * Outputs:
@@ -151,6 +160,7 @@ The VaultAuth contract manages role-based access control (admin, swapper, keeper
 * Notes:
     * Callable only by the admin.
     * Enforced in keeper/admin move functions through `_checkBufferRatio`.
+    * Changing the target moves no funds. A positive ratio bounds requests in both directions, including claims on marked positions. Zero disables these bounds. User withdrawals always use the local buffer.
     * Balances liquidity for withdrawals (higher buffer) versus yield from deployment (lower buffer).
 
 ### `function setToll(uint256 _toll) external onlyAdmin`
@@ -161,8 +171,8 @@ The VaultAuth contract manages role-based access control (admin, swapper, keeper
     * Emits `TollSet` event upon success.
 * Notes:
     * Callable only by the admin.
-    * Fee is deducted from deposits and sent to the fee receiver via `_sendFee`.
-    * Affects deposit and mint flows by reducing the net assets converted into shares.
+    * Fee is deducted from deposits and sent to VaultAuth via `_sendFee`.
+    * The toll reduces the shares issued for a fixed deposit and increases the amount paid to mint an exact number of shares.
 
 ### `function setTax(uint256 _tax) external onlyAdmin`
 * Purpose: Updates the withdrawal fee (tax) applied when users withdraw assets from the vault.
@@ -172,8 +182,8 @@ The VaultAuth contract manages role-based access control (admin, swapper, keeper
     * Emits `TaxSet` event upon success.
 * Notes:
     * Callable only by the admin.
-    * Fee is deducted from withdrawals and routed to the fee receiver.
-    * Affects `withdraw` and `redeem` flows by reducing the net assets users receive.
+    * Fee is deducted from withdrawals and routed to VaultAuth.
+    * A withdrawal burns enough shares to deliver the requested net assets. A redemption deducts tax from the quote paid for the specified shares.
 
 ### `function setMinBucketIndex(uint256 _minBucketIndex) external onlyAdmin`
 * Purpose: Updates the minimum bucket index into which liquidity can be deployed.
@@ -184,16 +194,17 @@ The VaultAuth contract manages role-based access control (admin, swapper, keeper
 * Notes:
     * Callable only by the admin.
     * Enforced in keeper/admin rebalancing through `_validDestination`, which reverts if liquidity is directed below this threshold.
-    * Used to prevent riskier allocations to very low-priced (risky) buckets.
+    * Lower indices represent higher prices. A positive floor limits the maximum entry price for `move`, `moveFromBuffer` and `returnQuoteToken`.
+    * Leave an eligible unmarked destination available for collateral settlement. See [bucket eligibility](Vault_API.md#eligible-destinations).
 
 ### `function retrieveFees(address token, uint256 amount) external onlyAdmin`
-* Purpose: Allows the admin to withdraw accrued fees from the vault.
+* Purpose: Allows the admin to withdraw tokens held by VaultAuth, including accrued fees.
 * Inputs:
-    * `address token` - the ERC-20 token address of the fee asset to retrieve.
+    * `address token` - the ERC-20 token address of the asset to retrieve.
     * `uint256 amount` - the amount of tokens to withdraw, in the token’s native decimals.
 * Outputs:
     * None.
 * Notes:
     * Callable only by the admin.
-    * Transfers the specified fee amount to the admin/fee receiver.
-    * Does not impact user deposits or shares; only moves fees accrued from tolls and taxes.
+    * Transfers the specified amount from VaultAuth to the current admin. Check the token's `Transfer` log. VaultAuth emits no event for this call.
+    * The admin can select any ERC-20 held by VaultAuth. There is no accrued-fee ledger. Match incoming quote transfers from the vault with the corresponding vault operations to reconcile fees.

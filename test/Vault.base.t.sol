@@ -19,28 +19,21 @@ import {IVault} from "../src/interfaces/IVault.sol";
 import {VaultAuth, IVaultAuth} from "../src/VaultAuth.sol";
 import {ERC4626} from "../src/ERC4626.sol";
 
-import {PoolMock} from "./mocks/PoolMock.sol";
-import {SageMock} from "./mocks/SageMock.sol";
+import {ERC20PoolFactory} from "ajna-core/ERC20PoolFactory.sol";
+import {IPoolErrors} from "ajna-core/interfaces/pool/commons/IPoolErrors.sol";
+import {MockERC20} from "./mocks/MockERC20.sol";
 
 abstract contract VaultBaseTest is Test {
     
     uint256 public constant WAD = 10 ** 18;
 
-    function wmul(uint256 x, uint256 y) internal pure returns (uint256) {
-        return (x * y + WAD / 2) / WAD;
-    }
-    
+    uint256 internal constant PRICE_ONE = 4156;
+
     address public alice   = makeAddr("alice");
     address public bob     = makeAddr("bob");
     address public keeper  = makeAddr("keeper");
     address public admin   = makeAddr("admin");
     address public swapper = makeAddr("swapper");
-
-    // Fork testing info
-    bool    public liveFork;
-    uint256 public forkBlock = 23119641;
-    address public constant sUSDe_DAI_POOL = 0x34bC3D3d274A355f3404c5dEe2a96335540234de;
-    address public constant AJNA_INFO = 0x30c5eF2997d6a882DE52c4ec01B6D0a5e5B4fAAE;
 
     Vault         public vault;
     VaultAuth     public auth;
@@ -48,29 +41,24 @@ abstract contract VaultBaseTest is Test {
     IPool         public pool;
     PoolInfoUtils public info;
 
-    modifier onlyLiveFork() {
-        if (!liveFork) {
-            console.log("Advanced tests not enabled - Live fork not enabled");
-            return;
-        }
-        _;
+    function setUp() public virtual {
+        _setUpVault(18, 18);
     }
 
-    function setUp() public virtual {
-        try vm.envString("ETH_RPC_URL") returns (string memory rpcUrl) {
-            vm.createSelectFork(rpcUrl, forkBlock);
-            pool = IPool(sUSDe_DAI_POOL);
-            info = PoolInfoUtils(AJNA_INFO);
-            liveFork = true;
-            console.log("Advanced tests enabled with fork");
-            console.log("block.timestamp", block.timestamp);
-            console.log();
-        } catch {
-            pool = IPool(address(new PoolMock(address(0), address(0))));
-            info = PoolInfoUtils(address(new SageMock()));
-            console.log("block.timestamp", block.timestamp);
-        }
-        
+    function _deployPool(address collateral, address quote) internal returns (IPool) {
+        ERC20PoolFactory factory = new ERC20PoolFactory(makeAddr("ajna"));
+        return IPool(factory.deployPool(collateral, quote, 7 days, 0.05 ether));
+    }
+
+    function _setUpVault(uint8 quoteDecimals, uint8 collateralDecimals) internal {
+        MockERC20 quote = new MockERC20("QuoteToken", "QT", quoteDecimals);
+        MockERC20 collateral = new MockERC20("Collateral", "COL", collateralDecimals);
+        _setUpVault(quote, collateral);
+    }
+
+    function _setUpVault(MockERC20 quote, MockERC20 collateral) internal {
+        pool = _deployPool(address(collateral), address(quote));
+        info = new PoolInfoUtils();
         auth = new VaultAuth();
         vault = new Vault(pool, address(info), IERC20(pool.quoteTokenAddress()), "Vault", "VAULT", IVaultAuth(address(auth)));
         buffer = Buffer(vault.buffer());
@@ -82,8 +70,8 @@ abstract contract VaultBaseTest is Test {
         IERC20(vault.asset()).approve(address(vault), type(uint256).max);
         vm.stopPrank();
 
-        deal(vault.asset(), alice, 1000 ether);
-        deal(vault.asset(), bob, 1000 ether);
+        quote.mint(alice, 1000 * 10 ** uint256(quote.decimals()));
+        quote.mint(bob, 1000 * 10 ** uint256(quote.decimals()));
 
         // Transfer admin rights to test admin and configure
         auth.setAdmin(admin);
@@ -102,16 +90,37 @@ abstract contract VaultBaseTest is Test {
         // TODO replace with the configurable pool ratio when admin is added
         return (_totalAssets * (10000 - auth.bufferRatio())) / 10000;
     }
-    
-    function _mockLenderInfo(uint256 _bucket, uint256 _newLps) internal {
-        vm.mockCall(
-            address(pool),
-            abi.encodeWithSelector(
-                pool.lenderInfo.selector,
-                _bucket,
-                address(vault)
-            ),
-            abi.encode(_newLps, block.timestamp)
-        );
+
+    function _borrow(uint256 amount) internal returns (bytes32 loanId) {
+        vm.warp(vm.getBlockTimestamp() + 20 minutes);
+        address collateral = pool.collateralAddress();
+        deal(collateral, bob, 1000 * 10 ** uint256(ERC20(collateral).decimals()));
+        vm.startPrank(bob);
+        IERC20(collateral).approve(address(pool), type(uint256).max);
+        (, loanId) = pool.drawDebt(bob, amount, PRICE_ONE, 300 ether, bytes32(0));
+        vm.stopPrank();
+    }
+
+    function _addCollateral(uint256 index, uint256 amount) internal {
+        MockERC20 collateral = MockERC20(pool.collateralAddress());
+        collateral.mint(alice, amount / pool.collateralScale());
+        vm.startPrank(alice);
+        collateral.approve(address(pool), type(uint256).max);
+        pool.addCollateral(amount, index, vm.getBlockTimestamp());
+        vm.stopPrank();
+    }
+
+    function _recover(address caller, uint256 index, uint256 amount) internal {
+        uint256[] memory indexes = new uint256[](1);
+        indexes[0] = index;
+        uint256[] memory amounts = new uint256[](1);
+        amounts[0] = amount;
+        vm.prank(caller);
+        vault.recoverCollateral(indexes, amounts);
+    }
+
+    function _assertLps(uint256 index, uint256 expected) internal view {
+        assertEq(vault.lps(index), expected);
+        assertEq(pool.lenderInfo(index, address(vault)), expected);
     }
 }

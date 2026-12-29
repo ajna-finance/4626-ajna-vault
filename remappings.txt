@@ -1,3 +1,6 @@
 forge-std/=lib/forge-std/src/
 @openzeppelin/contracts/=lib/ajna-core/lib/openzeppelin-contracts/contracts/
 ajna-core/=lib/ajna-core/src/
+@prb-math/=lib/ajna-core/lib/prb-math/
+@clones/=lib/ajna-core/lib/clones-with-immutable-args/src/
+@base64-sol/=lib/ajna-core/lib/base64/

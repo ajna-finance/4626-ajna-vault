@@ -6,7 +6,6 @@
 
 pragma solidity ^0.8.18;
 import "./Vault.base.t.sol";
-import {MockERC20} from "./mocks/MockERC20.sol";
 
 contract Vault4626Test is VaultBaseTest {
 
@@ -161,10 +160,9 @@ contract Vault4626Test is VaultBaseTest {
         uint256 bufferAssets = IERC20(vault.asset()).balanceOf(vault.buffer());
         assertEq(bufferAssets, assets, "Buffer should have assets from the deposit");
 
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
         uint256 targetForPool = _calculatePoolTarget(vault.totalAssets());
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, targetForPool);
+        vault.moveFromBuffer(PRICE_ONE, targetForPool);
 
         assertLt(Buffer(vault.buffer()).total(), 100 * WAD, "Buffer should have less assets after moving to buffer");
 
@@ -261,45 +259,17 @@ contract Vault4626Test is VaultBaseTest {
 
         vm.prank(alice);
         vault.deposit(assets, alice);
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, wadAssets);
+        vault.moveFromBuffer(PRICE_ONE, wadAssets);
 
         address gem = pool.collateralAddress();
         uint256 gemBalanceBefore = IERC20(gem).balanceOf(admin);
-        uint256 lpsToRecover = vault.lps(htpIndex);
         uint256 totalAssetsBefore = vault.totalAssets();
-        (
-            uint256 price,
-            /* quoteToken */,
-            /* collateral */,
-            uint256 bucketLP,
-            /* scale */,
-            /* exchangeRate */
-        ) = info.bucketInfo(address(pool), htpIndex);
-
-        // Recovers the whole bucket
+        (uint256 price,,,,) = info.bucketInfo(address(pool), PRICE_ONE);
         uint256 gemsToRecover = (totalAssetsBefore * WAD) / price;
-
-        // Pretend like the pool had collateral to remove and it sent it to the vault
-        deal(gem, address(vault), gemsToRecover);
-        vm.startPrank(admin);
-        vm.mockCall(
-            address(pool),
-            abi.encodeWithSelector(pool.removeCollateral.selector, gemsToRecover, htpIndex),
-            abi.encode(gemsToRecover, lpsToRecover)
-        );
-        vm.mockCall(
-            address(info),
-            abi.encodeWithSelector(info.bucketInfo.selector, address(pool), htpIndex),
-            abi.encode(price, 0, gemsToRecover, bucketLP, 0, 0)
-        );
-        uint256[] memory indexes = new uint256[](1);
-        indexes[0] = htpIndex;
-        uint256[] memory amounts = new uint256[](1);
-        amounts[0] = gemsToRecover;
-        vault.recoverCollateral(indexes, amounts);
-        vm.stopPrank();
+        _addCollateral(PRICE_ONE, gemsToRecover);
+        _recover(admin, PRICE_ONE, gemsToRecover);
+        _assertLps(PRICE_ONE, 0);
 
         assertEq(IERC20(gem).balanceOf(admin), gemBalanceBefore + gemsToRecover, "Admin didn't receive assets");
         assertEq(IERC20(gem).balanceOf(address(vault)), 0, "Vault should have no assets");
@@ -320,13 +290,11 @@ contract Vault4626Test is VaultBaseTest {
         pool.updateInterest();
         uint256 wadAssets = 100 * WAD;
 
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
 
         uint256 totalAssetsBefore = vault.totalAssets();
         deal(vault.asset(), address(admin), wadAssets);
         uint256 adminAssetBalanceBefore = IERC20(vault.asset()).balanceOf(admin);
         assertEq(vault.balanceOf(admin), 0, "Admin should have no shares before");
-        uint256 depositFee = wmul(wadAssets, info.depositFeeRate(address(pool)));
 
         // Vault will be paused when the admin recovers collateral
         vm.prank(admin);
@@ -334,17 +302,16 @@ contract Vault4626Test is VaultBaseTest {
 
         vm.startPrank(admin);
         IERC20(vault.asset()).approve(address(vault), type(uint256).max);
-        vault.returnQuoteToken(htpIndex, wadAssets);
+        vault.returnQuoteToken(PRICE_ONE, wadAssets);
         vm.stopPrank();
 
         console.log("totalAssetsAfter     ", vault.totalAssets());
         console.log("totalAssetsBefore    ", totalAssetsBefore);
-        assertEq(vault.totalAssets(), totalAssetsBefore + wadAssets - depositFee, "Vault should have more assets");
+        assertEq(vault.totalAssets(), totalAssetsBefore + wadAssets, "Vault should have more assets");
         assertEq(IERC20(vault.asset()).balanceOf(admin), adminAssetBalanceBefore - wadAssets, "Admin should have less assets");
         assertEq(vault.balanceOf(admin), 0, "Admin should have no shares");
 
-        // Vault should be unpaused
-        assertEq(vault.removedCollateralValue(), 0, "Vault should be unpaused");
+        assertTrue(vault.paused());
         assertEq(vault.removedCollateralValue(), 0, "Vault should have no removed collateral value");
     }
 
@@ -355,45 +322,17 @@ contract Vault4626Test is VaultBaseTest {
         vm.prank(alice);
         vault.deposit(assets, alice);
 
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, wadAssets);
+        vault.moveFromBuffer(PRICE_ONE, wadAssets);
 
         address gem = pool.collateralAddress();
         uint256 gemBalanceBefore = IERC20(gem).balanceOf(swapper);
-        uint256 lpsToRecover = vault.lps(htpIndex);
         uint256 totalAssetsBefore = vault.totalAssets();
-        (
-            uint256 price,
-            /* quoteToken */,
-            /* collateral */,
-            uint256 bucketLP,
-            /* scale */,
-            /* exchangeRate */
-        ) = info.bucketInfo(address(pool), htpIndex);
-
-        // Recovers the whole bucket
+        (uint256 price,,,,) = info.bucketInfo(address(pool), PRICE_ONE);
         uint256 gemsToRecover = (totalAssetsBefore * WAD) / price;
-
-        // Pretend like the pool has collateral to remove and it sends it to the vault
-        deal(gem, address(vault), gemsToRecover);
-        vm.startPrank(swapper);
-        vm.mockCall(
-            address(pool),
-            abi.encodeWithSelector(pool.removeCollateral.selector, gemsToRecover, htpIndex),
-            abi.encode(gemsToRecover, lpsToRecover)
-        );
-        vm.mockCall(
-            address(info),
-            abi.encodeWithSelector(info.bucketInfo.selector, address(pool), htpIndex),
-            abi.encode(price, 0, gemsToRecover, bucketLP, 0, 0)
-        );
-        uint256[] memory indexes = new uint256[](1);
-        indexes[0] = htpIndex;
-        uint256[] memory amounts = new uint256[](1);
-        amounts[0] = gemsToRecover;
-        vault.recoverCollateral(indexes, amounts);
-        vm.stopPrank();
+        _addCollateral(PRICE_ONE, gemsToRecover);
+        _recover(swapper, PRICE_ONE, gemsToRecover);
+        _assertLps(PRICE_ONE, 0);
 
         assertEq(IERC20(gem).balanceOf(swapper), gemBalanceBefore + gemsToRecover, "Swapper didn't receive assets");
         assertEq(IERC20(gem).balanceOf(address(vault)), 0, "Vault should have no assets");
@@ -414,13 +353,11 @@ contract Vault4626Test is VaultBaseTest {
         pool.updateInterest();
         uint256 wadAssets = 100 * WAD;
 
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
 
         uint256 totalAssetsBefore = vault.totalAssets();
         deal(vault.asset(), address(swapper), wadAssets);
         uint256 swapperAssetBalanceBefore = IERC20(vault.asset()).balanceOf(swapper);
         assertEq(vault.balanceOf(swapper), 0, "Swapper should have no shares before");
-        uint256 depositFee = wmul(wadAssets, info.depositFeeRate(address(pool)));
 
         // Vault will be paused when the admin recovers collateral
         vm.prank(admin);
@@ -428,17 +365,16 @@ contract Vault4626Test is VaultBaseTest {
 
         vm.startPrank(swapper);
         IERC20(vault.asset()).approve(address(vault), type(uint256).max);
-        vault.returnQuoteToken(htpIndex, wadAssets);
+        vault.returnQuoteToken(PRICE_ONE, wadAssets);
         vm.stopPrank();
 
         console.log("totalAssetsAfter     ", vault.totalAssets());
         console.log("totalAssetsBefore    ", totalAssetsBefore);
-        assertEq(vault.totalAssets(), totalAssetsBefore + wadAssets - depositFee, "Vault should have more assets");
+        assertEq(vault.totalAssets(), totalAssetsBefore + wadAssets, "Vault should have more assets");
         assertEq(IERC20(vault.asset()).balanceOf(swapper), swapperAssetBalanceBefore - wadAssets, "Swapper should have less assets");
         assertEq(vault.balanceOf(swapper), 0, "Swapper should have no shares");
 
-        // Vault should be unpaused
-        assertEq(vault.removedCollateralValue(), 0, "Vault should be unpaused");
+        assertTrue(vault.paused());
         assertEq(vault.removedCollateralValue(), 0, "Vault should have no removed collateral value");
     }
 
@@ -486,9 +422,8 @@ contract Vault4626Test is VaultBaseTest {
         vault.deposit(assets, alice);
 
         // Move half of the buffer funds to a bucket (reducing buffer availability)
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, assets / 2);
+        vault.moveFromBuffer(PRICE_ONE, assets / 2);
 
         // Alice's actual asset value based on shares
         uint256 aliceAssetValue = vault.convertToAssets(vault.balanceOf(alice));
@@ -527,9 +462,8 @@ contract Vault4626Test is VaultBaseTest {
         uint256 aliceShares = vault.balanceOf(alice);
 
         // Move half of the buffer funds to a bucket (reducing buffer availability)
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, assets / 2);
+        vault.moveFromBuffer(PRICE_ONE, assets / 2);
 
         // Buffer LPs (what's actually available for redemption)
         uint256 bufferLps = vault.convertToShares(Buffer(vault.buffer()).total());
@@ -553,25 +487,9 @@ contract Vault4626Test is VaultBaseTest {
     }
 
     function test_maxWithdraw_and_maxRedeem_6DecimalAsset() public {
-        // Only run when not connected to ETH RPC (using mocks)
-        if (liveFork) {
-            console.log("Skipping 6-decimal test - Live fork is enabled");
-            return;
-        }
-
-        // Deploy a mock 6-decimal quote token (like USDC)
-        MockERC20 sixDecimalToken = new MockERC20("USDC", "USDC", 6);
-
-        // Deploy a new pool mock with 6-decimal quote token
-        PoolMock mockPool = new PoolMock(address(sixDecimalToken), address(0));
-
-        // Deploy new vault with 6-decimal asset
-        Vault vault6 = new Vault(IPool(address(mockPool)), address(info), IERC20(address(sixDecimalToken)), "Vault6", "V6", IVaultAuth(address(auth)));
-
-        // Setup alice with 6-decimal tokens
-        deal(address(sixDecimalToken), alice, 1000 * 10**6); // 1000 USDC
-        vm.prank(alice);
-        sixDecimalToken.approve(address(vault6), type(uint256).max);
+        _setUpVault(6, 18);
+        Vault vault6 = vault;
+        IERC20 sixDecimalToken = IERC20(vault.asset());
 
         // Alice deposits 100 USDC (6 decimals)
         uint256 assets = 100 * 10**6;
@@ -583,9 +501,8 @@ contract Vault4626Test is VaultBaseTest {
         console.log("Alice assets deposited (6 decimals):", assets);
 
         // Move 50 WAD from buffer to pool (buffer works in WAD internally)
-        uint256 htpIndex = info.priceToIndex(info.htp(address(mockPool)));
         vm.prank(keeper);
-        vault6.moveFromBuffer(htpIndex, 50 * WAD);
+        vault6.moveFromBuffer(PRICE_ONE, 50 * WAD);
 
         // Buffer.total() returns WAD (18 decimals), but vault has 6-decimal asset
         uint256 bufferTotalWad = Buffer(vault6.buffer()).total();
@@ -658,97 +575,103 @@ contract Vault4626Test is VaultBaseTest {
     }
 
     function test_previewDeposit_paused() public {
-        vm.prank(admin);
+        _setUpVault(6, 18);
+        vm.startPrank(admin);
+        auth.setToll(100);
         auth.pause();
-        assertEq(vault.previewDeposit(100 * WAD), 0, "Vault should have no preview deposit");
+        vm.stopPrank();
+
+        uint256 shares = vault.previewDeposit(100e6 + 1);
+        assertEq(shares, 99 ether);
+        assertEq(vault.previewDeposit(0), 0);
+
+        vm.prank(admin);
+        auth.unpause();
+        vm.prank(alice);
+        assertEq(vault.deposit(100e6 + 1, alice), shares);
     }
 
     function test_previewMint_paused() public {
-        vm.prank(admin);
+        _setUpVault(6, 18);
+        vm.startPrank(admin);
+        auth.setToll(100);
         auth.pause();
-        assertEq(vault.previewMint(100 * WAD), 0, "Vault should have no preview mint");
+        vm.stopPrank();
+
+        uint256 assets = vault.previewMint(99 ether - 1);
+        assertEq(assets, 100e6);
+        assertEq(vault.previewMint(0), 0);
+
+        vm.prank(admin);
+        auth.unpause();
+        vm.prank(alice);
+        assertEq(vault.mint(99 ether - 1, alice), assets);
     }
 
     function test_previewWithdraw_paused() public {
-        vm.prank(admin);
+        _setUpVault(6, 18);
+        vm.prank(alice);
+        vault.deposit(100e6, alice);
+        vm.startPrank(admin);
+        auth.setTax(100);
         auth.pause();
-        assertEq(vault.previewWithdraw(100 * WAD), 0, "Vault should have no preview withdraw");
+        vm.stopPrank();
+
+        uint256 shares = vault.previewWithdraw(99e6);
+        assertEq(shares, 100 ether);
+        assertEq(vault.previewWithdraw(0), 0);
+
+        vm.prank(admin);
+        auth.unpause();
+        vm.prank(alice);
+        assertEq(vault.withdraw(99e6, alice, alice), shares);
     }
 
     function test_previewRedeem_paused() public {
+        _setUpVault(6, 18);
+        vm.prank(alice);
+        uint256 shares = vault.deposit(100e6 + 1, alice);
+        vm.prank(admin);
+        auth.setTax(100);
+        assertEq(vault.previewRedeem(shares), 99e6);
+
         vm.prank(admin);
         auth.pause();
-        assertEq(vault.previewRedeem(100 * WAD), 0, "Vault should have no preview redeem");
+        assertEq(vault.previewRedeem(shares), 99e6);
+        assertEq(vault.previewRedeem(0), 0);
+        assertEq(vault.maxWithdraw(alice), 0);
+        assertEq(vault.maxRedeem(alice), 0);
+        vm.expectRevert(IVault.VaultPaused.selector);
+        vm.prank(alice);
+        vault.redeem(shares, alice, alice);
+
+        vm.prank(admin);
+        auth.unpause();
+        vm.prank(alice);
+        assertEq(vault.redeem(shares, alice, alice), 99e6);
     }
 
     function test_recoverCollateral_6DecimalToken() public {
-        // Only run when not connected to ETH RPC (using mocks)
-        if (liveFork) {
-            console.log("Skipping 6-decimal test - Live fork is enabled");
-            return;
-        }
-
-        // Deploy a mock 6-decimal token to use as collateral
-        MockERC20 sixDecimalToken = new MockERC20("USDC", "USDC", 6);
-
-        // Mock the pool to return our 6-decimal token as collateral
-        vm.mockCall(
-            address(pool),
-            abi.encodeWithSelector(pool.collateralAddress.selector),
-            abi.encode(address(sixDecimalToken))
-        );
+        _setUpVault(18, 6);
 
         uint256 assets = 100 * 10 ** vault.assetDecimals();
         uint256 wadAssets = 100 * WAD;
 
         vm.prank(alice);
         vault.deposit(assets, alice);
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, wadAssets);
+        vault.moveFromBuffer(PRICE_ONE, wadAssets);
 
         address gem = pool.collateralAddress();
         uint256 gemBalanceBefore = IERC20(gem).balanceOf(admin);
-        uint256 lpsToRecover = vault.lps(htpIndex);
         uint256 totalAssetsBefore = vault.totalAssets();
-        (
-            uint256 price,
-            /* quoteToken */,
-            /* collateral */,
-            uint256 bucketLP,
-            /* scale */,
-            /* exchangeRate */
-        ) = info.bucketInfo(address(pool), htpIndex);
-
-        // Calculate gems to recover in 6 decimals
-        // totalAssetsBefore and price are both in WAD (18 decimals)
-        // We want the result in 6 decimals for USDC
-        uint256 gemsToRecover = (totalAssetsBefore * 10**6) / price;
-        uint256 collateralWad = (totalAssetsBefore * WAD) / price;
-
-        console.log("gemsToRecover", gemsToRecover);
-        console.log("collateralWad", collateralWad);
-
-        // Give the vault the 6-decimal collateral tokens
-        deal(address(sixDecimalToken), address(vault), gemsToRecover);
-
-        vm.startPrank(admin);
-        vm.mockCall(
-            address(pool),
-            abi.encodeWithSelector(pool.removeCollateral.selector, collateralWad, htpIndex),
-            abi.encode(collateralWad, lpsToRecover)
-        );
-        vm.mockCall(
-            address(info),
-            abi.encodeWithSelector(info.bucketInfo.selector, address(pool), htpIndex),
-            abi.encode(price, 0, collateralWad, bucketLP, 0, 0)
-        );
-        uint256[] memory indexes = new uint256[](1);
-        indexes[0] = htpIndex;
-        uint256[] memory amounts = new uint256[](1);
-        amounts[0] = collateralWad;
-        vault.recoverCollateral(indexes, amounts);
-        vm.stopPrank();
+        uint256 gemsToRecover = 100 * 10**6;
+        _borrow(wadAssets);
+        vm.prank(keeper);
+        vault.markForWithdrawal(PRICE_ONE);
+        _addCollateral(PRICE_ONE, wadAssets);
+        _recover(admin, PRICE_ONE, type(uint256).max);
+        _assertLps(PRICE_ONE, 0);
 
         assertEq(IERC20(gem).balanceOf(admin), gemBalanceBefore + gemsToRecover, "Admin didn't receive 6-decimal collateral");
         console.log("IERC20(gem).balanceOf(admin)", IERC20(gem).balanceOf(admin));

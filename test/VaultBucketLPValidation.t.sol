@@ -13,7 +13,6 @@ contract VaultBucketLPValidationTest is VaultBaseTest {
     
     uint256 constant DANGEROUS_LP_THRESHOLD = 1_000_000;
     
-    // Helper function to mock bucket info for both local and fork tests
     function _mockBucketInfo(
         address _pool,
         uint256 _bucket,
@@ -33,7 +32,6 @@ contract VaultBucketLPValidationTest is VaultBaseTest {
                 _quoteToken, // quoteToken
                 _collateral, // collateral  
                 _bucketLP,   // bucketLP
-                0,           // scale
                 0            // exchangeRate
             )
         );
@@ -218,43 +216,72 @@ contract VaultBucketLPValidationTest is VaultBaseTest {
         vm.prank(keeper);
         vault.move(4000, 4100, 5 ether);
         
-        // If we reach here and shouldn't have reverted, the test passes
-        if (!shouldRevert) {
-            assertTrue(true, "Move succeeded as expected");
-        }
+        if (!shouldRevert) _assertLps(4100, 5 ether);
     }
-    
-    // Test for live fork - uses real pool data
-    function test_bucketLPValidationOnFork() public onlyLiveFork {
-        // Setup: deposit funds
-        deal(vault.asset(), alice, 100 ether);
+
+    function test_liveBucketLpThreshold() public {
+        vm.prank(alice);
+        vault.deposit(10 ether, alice);
+        vm.startPrank(bob);
+        IERC20(vault.asset()).approve(address(pool), DANGEROUS_LP_THRESHOLD + 1);
+        pool.addQuoteToken(DANGEROUS_LP_THRESHOLD, PRICE_ONE, block.timestamp);
+        vm.stopPrank();
+        vm.expectRevert(abi.encodeWithSelector(
+            IVault.BucketLPDangerous.selector, address(pool), PRICE_ONE, DANGEROUS_LP_THRESHOLD
+        ));
+        vm.prank(keeper);
+        vault.moveFromBuffer(PRICE_ONE, 10 ether);
+        assertEq(buffer.total(), 10 ether);
+
+        vm.prank(bob);
+        pool.addQuoteToken(1, PRICE_ONE, block.timestamp);
+        vm.prank(keeper);
+        vault.moveFromBuffer(PRICE_ONE, 10 ether);
+        _assertLps(PRICE_ONE, 10 ether);
+    }
+
+    function test_ownMarkBlocksAddAndBothMoveDirections() public {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
-        
-        // First, move some funds to a known bucket
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
+        vm.startPrank(keeper);
+        vault.moveFromBuffer(PRICE_ONE, 40 ether);
+        vault.moveFromBuffer(PRICE_ONE + 1, 40 ether);
+        vault.markForWithdrawal(PRICE_ONE);
+        vm.expectRevert(IPoolErrors.MarkedForWithdrawal.selector);
+        vault.moveFromBuffer(PRICE_ONE, 10 ether);
+        vm.expectRevert(IPoolErrors.MarkedForWithdrawal.selector);
+        vault.move(PRICE_ONE + 1, PRICE_ONE, 10 ether);
+        vm.expectRevert(IPoolErrors.MarkedForWithdrawal.selector);
+        vault.move(PRICE_ONE, PRICE_ONE + 1, 10 ether);
+        vm.stopPrank();
+        assertEq(buffer.total(), 20 ether);
+        _assertLps(PRICE_ONE, 40 ether);
+        _assertLps(PRICE_ONE + 1, 40 ether);
+    }
+
+    function test_foreignMarkAndCollateralAllowDestination() public {
+        vm.prank(alice);
+        vault.deposit(100 ether, alice);
+        vm.startPrank(bob);
+        IERC20(vault.asset()).approve(address(pool), 10 ether);
+        pool.addQuoteToken(10 ether, PRICE_ONE, block.timestamp);
+        pool.markForWithdrawal(bob, PRICE_ONE);
+        vm.stopPrank();
+
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 10 ether);
-        
-        // Get real bucket info from the fork
-        (,,,uint256 realBucketLP,,) = info.bucketInfo(address(pool), htpIndex + 1);
-        console.log("Real bucket LP at index", htpIndex + 1, ":", realBucketLP);
-        
-        // Test with a mock dangerous bucket
-        _mockBucketInfo(address(pool), htpIndex + 100, 500_000, 0.5 ether, 0);
-        
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                IVault.BucketLPDangerous.selector,
-                address(pool),
-                htpIndex + 100,
-                500_000
-            )
-        );
-        vm.prank(keeper);
-        vault.move(htpIndex, htpIndex + 100, 5 ether);
-        
-        // Clear mock and test with real data if bucket is safe
-        vm.clearMockedCalls();
+        vault.moveFromBuffer(PRICE_ONE, 10 ether);
+        _assertLps(PRICE_ONE, 10 ether);
+        _addCollateral(PRICE_ONE, 20 ether);
+        (, uint256 collateral,) = pool.bucketInfo(PRICE_ONE);
+        assertEq(collateral, 20 ether);
+        (bool marked,,,,,,) = pool.lenderExit(PRICE_ONE, bob);
+        assertTrue(marked);
+        vm.startPrank(keeper);
+        vault.moveFromBuffer(PRICE_ONE + 1, 20 ether);
+        vault.move(PRICE_ONE + 1, PRICE_ONE, 20 ether);
+        vm.stopPrank();
+        _assertLps(PRICE_ONE, 30 ether);
+        _assertLps(PRICE_ONE + 1, 0);
+        assertEq(vault.totalAssets(), 100 ether);
     }
 }

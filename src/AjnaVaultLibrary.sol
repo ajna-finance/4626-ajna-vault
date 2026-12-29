@@ -15,7 +15,6 @@ import {IPool} from "ajna-core/interfaces/pool/IPool.sol";
 import {Buffer} from "./Buffer.sol";
 import {PoolInfoUtils} from "ajna-core/PoolInfoUtils.sol";
 import {Maths} from "lib/ajna-core/src/libraries/internal/Maths.sol";
-import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
@@ -83,17 +82,20 @@ library AjnaVaultLibrary {
         _pool.updateInterest();
 
         Vault _vault = Vault(address(this));
+        uint8 _assetDecimals = _vault.assetDecimals();
         _checkBufferRatio(
             _auth,
             _buffer,
             true,
             _wad,
-            _convertAssetToWad(_vault.totalAssets(), _vault.assetDecimals())
+            _convertAssetToWad(_vault.totalAssets(), _assetDecimals)
         );
 
         (_assets, _fromLps) = _pool.removeQuoteToken(_wad, _fromIndex);
 
-        (_toLps, _assets) = _buffer.addQuoteToken(_assets, 0, block.timestamp);
+        uint256 _rawAssets = _convertWadToAsset(_assets, _assetDecimals);
+        _assets = _convertAssetToWad(_rawAssets, _assetDecimals);
+        if (_assets != 0) (_toLps, _assets) = _buffer.addQuoteToken(_assets, 0, block.timestamp);
     }
 
     function recoverCollateral(
@@ -113,7 +115,6 @@ library AjnaVaultLibrary {
             /* _quoteToken */,
             /* _collateral */,
             /* _bucketLP */,
-            /* scale */,
             /* exchangeRate */
         ) = _info.bucketInfo(address(_pool), _fromIndex );
         address _gem = _pool.collateralAddress();
@@ -131,7 +132,9 @@ library AjnaVaultLibrary {
             _lpDust
         );
 
-        _transferTokenFrom(_gem, address(this), msg.sender, _convertWadToAsset(_gems, ERC20(_gem).decimals()));
+        if (_gems != 0) {
+            _transferTokenFrom(_gem, address(this), msg.sender, _convertWadToAsset(_gems, ERC20(_gem).decimals()));
+        }
         _value = (_gems * _price) / WAD;
     }
 
@@ -146,35 +149,6 @@ library AjnaVaultLibrary {
         _validDestination(_info, _pool, _toIndex, _auth);
 
         (_toLps, _assets) = _pool.addQuoteToken(_amt, _toIndex, block.timestamp);
-    }
-
-    // External View Functions
-
-    function lpToValue(
-        PoolInfoUtils _info,
-        IPool _pool,
-        uint256 _bucket,
-        uint256 _lps
-    ) external view returns (uint256) {
-        (
-            uint256 _price,
-            uint256 _quoteToken,
-            uint256 _collateral,
-            uint256 _bucketLP,
-            /* scale */,
-            /* exchangeRate */
-        ) = _info.bucketInfo(address(_pool), _bucket);
-
-        if (_quoteToken == 0 && _collateral == 0) return 0;
-
-        if (_bucketLP == 0) return 0;
-
-        return Math.mulDiv(
-            (_quoteToken * WAD) + (_collateral * _price),
-            _lps,
-            _bucketLP * WAD,
-            Math.Rounding.Down
-        );
     }
 
     /**
@@ -327,16 +301,9 @@ library AjnaVaultLibrary {
         if (afterLps == 0) {
             _removeBucket(_buckets, _bucketsIndex, _bucket);
         } else if (afterLps < _lpDust) {
-            revert IVault.DustyBucket(_pool, _bucket);
+            (bool marked,,,,,,) = IPool(_pool).lenderExit(_bucket, address(this));
+            if (!marked) revert IVault.DustyBucket(_pool, _bucket);
         }
-    }
-
-    function removeBucket(
-        uint256[] storage _buckets,
-        mapping(uint256 => uint256) storage _bucketsIndex,
-        uint256 _bucket
-    ) external {
-        _removeBucket(_buckets, _bucketsIndex, _bucket);
     }
 
     function _removeBucket(
@@ -384,7 +351,7 @@ library AjnaVaultLibrary {
         uint256 _bucket,
         IVaultAuth _auth
     ) internal view {
-        (,,, uint256 _bucketLP,,) = _info.bucketInfo(address(_pool), _bucket);
+        (,,, uint256 _bucketLP,) = _info.bucketInfo(address(_pool), _bucket);
         if (_bucketLP != 0 && _bucketLP <= 1_000_000) {
             revert IVault.BucketLPDangerous(address(_pool), _bucket, _bucketLP);
         }

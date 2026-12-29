@@ -61,10 +61,9 @@ contract VaultBufferRatioTest is VaultBaseTest {
         
         // Should be able to move all assets to pool buckets
         uint256 bufferBalance = IERC20(vault.asset()).balanceOf(vault.buffer());
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
         
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, bufferBalance);
+        vault.moveFromBuffer(PRICE_ONE, bufferBalance);
         
         assertEq(IERC20(vault.asset()).balanceOf(vault.buffer()), 0, "Buffer should be empty");
     }
@@ -76,20 +75,46 @@ contract VaultBufferRatioTest is VaultBaseTest {
         
         // With 20% ratio and 1000 total, we need 200 in buffer
         // So we can move at most 800 out
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 800 * WAD);
+        vault.moveFromBuffer(PRICE_ONE, 800 * WAD);
         
         // Now buffer has exactly 20% (200 out of 1000)
         // We shouldn't be able to move more to buffer (would exceed 20%)
         vm.expectRevert(abi.encodeWithSelector(IVault.BufferRatioExceeded.selector));
         vm.prank(keeper);
-        vault.moveToBuffer(htpIndex, 50 * WAD);
+        vault.moveToBuffer(PRICE_ONE, 50 * WAD);
         
         // We can't move more from buffer (would go below 20%)
         vm.expectRevert(abi.encodeWithSelector(IVault.BufferRatioExceeded.selector));
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 50 * WAD);
+        vault.moveFromBuffer(PRICE_ONE, 50 * WAD);
+    }
+
+    function test_markedClaimRespectsRemainingRoom() public {
+        vm.prank(admin);
+        auth.setBufferRatio(2000);
+        vm.startPrank(keeper);
+        vault.moveFromBuffer(PRICE_ONE, 800 ether);
+        vault.markForWithdrawal(PRICE_ONE);
+        vm.expectRevert(IVault.BufferRatioExceeded.selector);
+        vault.moveToBuffer(PRICE_ONE, 1);
+        vm.stopPrank();
+
+        vm.prank(alice);
+        vault.withdraw(100 ether, alice, alice);
+        assertEq(buffer.total(), 100 ether);
+        assertEq(vault.totalAssets(), 900 ether);
+        vm.startPrank(keeper);
+        vm.expectRevert(IVault.BufferRatioExceeded.selector);
+        vault.moveToBuffer(PRICE_ONE, 80 ether + 1);
+        vault.moveToBuffer(PRICE_ONE, 80 ether);
+        vm.expectRevert(IVault.BufferRatioExceeded.selector);
+        vault.moveToBuffer(PRICE_ONE, 1);
+        vm.stopPrank();
+        assertEq(buffer.total(), 180 ether);
+        _assertLps(PRICE_ONE, 800 ether);
+        assertEq(vault.lpToValue(PRICE_ONE), 720 ether);
+        assertEq(vault.totalAssets(), 900 ether);
     }
 
     function test_moveFromBuffer_respectsRatio() public {
@@ -101,16 +126,15 @@ contract VaultBufferRatioTest is VaultBaseTest {
         // With 30% ratio, we need at least 300 in buffer
         // So we can move at most 700 out
         
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
         
         // Moving 700 should work
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 700 * WAD);
+        vault.moveFromBuffer(PRICE_ONE, 700 * WAD);
         
         // Trying to move more should fail (would leave buffer below 30%)
         vm.expectRevert(abi.encodeWithSelector(IVault.BufferRatioExceeded.selector));
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 100 * WAD);
+        vault.moveFromBuffer(PRICE_ONE, 100 * WAD);
     }
 
     function test_moveFromBuffer_exactRatio() public {
@@ -118,11 +142,10 @@ contract VaultBufferRatioTest is VaultBaseTest {
         vm.prank(admin);
         auth.setBufferRatio(2500); // 25%
         
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
         
         // Move exactly enough to reach 25% buffer (250 out of 1000)
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 750 * WAD);
+        vault.moveFromBuffer(PRICE_ONE, 750 * WAD);
         
         // Buffer should now have exactly 25%
         uint256 bufferValue = buffer.lpToValue(vault.bufferLps());
@@ -139,9 +162,8 @@ contract VaultBufferRatioTest is VaultBaseTest {
         auth.setBufferRatio(2000); // 20%
         
         // Move assets to maintain 20% in buffer
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 800 * WAD);
+        vault.moveFromBuffer(PRICE_ONE, 800 * WAD);
         
         // New deposit should go to buffer
         uint256 bobDeposit = 500 * 10 ** vault.assetDecimals();
@@ -154,7 +176,7 @@ contract VaultBufferRatioTest is VaultBaseTest {
         // Now we have 1500 total, buffer has 700 (46.7%)
         // We should be able to move some from buffer
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 400 * WAD);
+        vault.moveFromBuffer(PRICE_ONE, 400 * WAD);
         
         // Buffer should now have 300 out of 1500 (20%)
     }
@@ -165,9 +187,8 @@ contract VaultBufferRatioTest is VaultBaseTest {
         auth.setBufferRatio(1000); // 10%
         
         // Move to achieve 10% buffer  
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 900 * WAD);
+        vault.moveFromBuffer(PRICE_ONE, 900 * WAD);
         
         // Buffer now has 100 WAD (10% of 1000)
         
@@ -177,7 +198,7 @@ contract VaultBufferRatioTest is VaultBaseTest {
         
         // Now we can move more from buffer (down to 5%)
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 50 * WAD);
+        vault.moveFromBuffer(PRICE_ONE, 50 * WAD);
         
         // Buffer now has 50 WAD (5% of 1000)
         
@@ -189,18 +210,15 @@ contract VaultBufferRatioTest is VaultBaseTest {
         // We can't move from buffer (already below target)
         vm.expectRevert(abi.encodeWithSelector(IVault.BufferRatioExceeded.selector));
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 10 * WAD);
+        vault.moveFromBuffer(PRICE_ONE, 10 * WAD);
         
-        // Due to pool fees, totalAssets is now less than 1000
-        // So 15% target is less than 150. Let's move a smaller amount
         vm.prank(keeper);
-        vault.moveToBuffer(htpIndex, 95 * WAD);
+        vault.moveToBuffer(PRICE_ONE, 95 * WAD);
         
-        // Now buffer has 145 WAD, close to the ~149 WAD target
         // Trying to move more should fail as we approach the target
         vm.expectRevert(abi.encodeWithSelector(IVault.BufferRatioExceeded.selector));
         vm.prank(keeper);
-        vault.moveToBuffer(htpIndex, 10 * WAD);
+        vault.moveToBuffer(PRICE_ONE, 10 * WAD);
     }
 
     function test_bufferRatio_zeroAllowsAnyMovement() public {
@@ -209,9 +227,8 @@ contract VaultBufferRatioTest is VaultBaseTest {
         auth.setBufferRatio(5000); // 50%
         
         // Move to achieve 50% buffer
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 500 * WAD);
+        vault.moveFromBuffer(PRICE_ONE, 500 * WAD);
         
         // Now set ratio back to 0 (no restriction)
         vm.prank(admin);
@@ -219,7 +236,7 @@ contract VaultBufferRatioTest is VaultBaseTest {
         
         // Should be able to move all from buffer
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 500 * WAD);
+        vault.moveFromBuffer(PRICE_ONE, 500 * WAD);
         assertEq(vault.bufferLps(), 0, "Buffer should be empty");
     }
 }

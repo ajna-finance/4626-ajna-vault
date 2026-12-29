@@ -10,37 +10,23 @@ import {Test, console} from "forge-std/Test.sol";
 
 import "./Vault.base.t.sol";
 
-/**
- * @title VaultUSDTDeployTest
- * @notice Test to reproduce USDT vault deployment failure on mainnet fork
- * @dev This test uses mainnet fork to test deployment with:
- *      - USDT (0xdac17f958d2ee523a2206206994597c13d831ec7) as quote token
- *      - wstETH/USDT pool (0xd7fef7e3ac0440086f6322dc47d72e6c96caa6ca) as underlying pool
- */
 contract VaultUSDTDeployTest is VaultBaseTest {
-
-    // Mainnet addresses
     address public constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
-    address public constant WSTETH_USDT_POOL = 0xD7feF7E3aC0440086f6322dC47d72E6C96caA6cA;
-
-    // Test actors
     address public deployer = makeAddr("deployer");
 
     function setUp() public override {
-        // Create fork at specific block for USDT pool
+        address quote;
         try vm.envString("ETH_RPC_URL") returns (string memory rpcUrl) {
             vm.createSelectFork(rpcUrl, 23955000);
-            liveFork = true;
-
-            pool = IPool(WSTETH_USDT_POOL);
-            info = PoolInfoUtils(AJNA_INFO);
+            quote = USDT;
         } catch {
-            liveFork = false;
+            quote = address(new MockERC20("USDT", "USDT", 6));
         }
+        pool = _deployPool(address(new ERC20("Collateral", "COL")), quote);
+        info = new PoolInfoUtils();
     }
 
-    function test_deployVaultWithUSDT() public onlyLiveFork {
-
+    function test_deployVaultWithUSDT() public {
         vm.startPrank(deployer);
 
         // Deploy VaultAuth
@@ -60,6 +46,8 @@ contract VaultUSDTDeployTest is VaultBaseTest {
         }
 
         vm.stopPrank();
+        assertEq(vault.assetDecimals(), 6);
+        assertEq(vault.asset(), pool.quoteTokenAddress());
     }
 
     // External function to enable try/catch
@@ -67,7 +55,7 @@ contract VaultUSDTDeployTest is VaultBaseTest {
         return new Vault(
             pool,
             address(info),
-            IERC20(USDT),
+            IERC20(pool.quoteTokenAddress()),
             "USDT Vault",
             "vUSDT",
             IVaultAuth(address(auth))

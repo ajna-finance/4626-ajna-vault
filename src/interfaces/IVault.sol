@@ -19,6 +19,7 @@ interface IVault {
     error VaultPaused();
     error RemovedCollateralValueNotZero();
     error DepositCapExceeded();
+    error ForfeitCapExceeded();
     error BufferRatioExceeded();
     error BucketLPDangerous(address pool, uint256 bucket, uint256 bucketLP);
     error BucketIndexTooLow(address pool, uint256 bucket, uint256 minBucketIndex);
@@ -29,5 +30,9 @@ interface IVault {
     event Move(address indexed caller, address indexed pool, uint256 fromBucket, uint256 toBucket, uint256 amount);
     event RecoverCollateral(address indexed caller, uint256 bucket, uint256 gems, uint256 lps, uint256 value);
     event ReturnQuoteToken(address indexed caller, uint256 bucket, uint256 amount, uint256 lps);
-    event Drain(address caller, uint256 bucket, uint256 lps, uint256 newLps);
+    event MaxForfeitWorthSet(uint256 newMaxForfeitWorth);
+
+    function maxForfeitWorth() external view returns (uint256);
+    function setMaxForfeitWorth(uint256 _maxForfeitWorth) external;
+    function forfeitExit(uint256 index) external returns (uint256 lp, uint256 worth);
 }

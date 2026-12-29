@@ -145,6 +145,15 @@ contract VaultDepositCapTest is VaultBaseTest {
         assertEq(maxDeposit, 0, "Max deposit should be 0 when cap is reached");
     }
 
+    function test_mint_uncappedSixDecimalAsset() public {
+        _setUpVault(6, 18);
+        assertEq(vault.maxMint(alice), type(uint256).max);
+
+        vm.prank(alice);
+        assertEq(vault.mint(WAD, alice), 1e6);
+        assertEq(vault.balanceOf(alice), WAD);
+    }
+
     function test_maxMint_respectsDepositCap() public {
         uint256 cap = 1000 * 10 ** vault.assetDecimals();
         

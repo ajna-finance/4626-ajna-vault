@@ -7,6 +7,7 @@
 
 pragma solidity ^0.8.18;
 import "./Vault.base.t.sol";
+import {IPoolEvents} from "ajna-core/interfaces/pool/commons/IPoolEvents.sol";
 
 contract VaultAjnaTest is VaultBaseTest {
 
@@ -21,51 +22,48 @@ contract VaultAjnaTest is VaultBaseTest {
         assertEq(Buffer(vault.buffer()).total(), Buffer(vault.buffer()).lpToValue(vault.bufferLps()), "Buffer total didn't match");
     }
 
-    function test_moveFromBuffer() public onlyLiveFork {
-        uint256 assets = 100 * 10 ** vault.assetDecimals();
-        uint256 wadAssets = 100 * WAD;
-
+    function test_moveFromBuffer() public {
+        IERC20 quote = IERC20(vault.asset());
+        uint256 initialBalance = quote.balanceOf(alice);
+        assertEq(pool.loanTerm(), 7 days);
         vm.prank(alice);
-        vault.deposit(wadAssets, alice);
-
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
-
-        uint256 beforeBufferBalance = IERC20(vault.asset()).balanceOf(vault.buffer());
-        uint256 beforePoolBalance = IERC20(vault.asset()).balanceOf(address(pool));
-        uint256 beforeTotalAssets = vault.totalAssets();
-
-        uint256 ajnaFee = wmul(wadAssets, info.depositFeeRate(address(pool)));
+        vault.deposit(100 ether, alice);
+        assertEq(quote.balanceOf(address(buffer)), 100 ether);
 
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, wadAssets);
+        vault.moveFromBuffer(PRICE_ONE, 100 ether);
+        assertEq(quote.balanceOf(address(pool)), 100 ether);
+        assertEq(quote.balanceOf(address(buffer)), 0);
+        assertEq(vault.bufferLps(), 0);
+        _assertLps(PRICE_ONE, 100 ether);
+        assertEq(vault.totalAssets(), 100 ether);
+        assertEq(vault.maxWithdraw(alice), 0);
 
-        assertEq(vault.totalAssets(), wadAssets - ajnaFee, "Total assets didn't decrease by fee");
-
-        uint256 afterBufferBalance = IERC20(vault.asset()).balanceOf(vault.buffer());
-        uint256 afterPoolBalance = IERC20(vault.asset()).balanceOf(address(pool));
-
-        assertEq(afterBufferBalance, beforeBufferBalance - assets, "Buffer balance didn't decrease");
-        assertEq(afterPoolBalance, beforePoolBalance + assets, "Pool balance didn't increase");
-        assertEq(vault.bufferLps(), 0, "Buffer lps didn't reset");
-        assertGt(vault.lps(htpIndex), 0, "Pool lps didn't increase");
-        assertLt(vault.totalAssets(), beforeTotalAssets, "Total assets didn't decrease - should due to fee");
+        vm.prank(keeper);
+        vault.moveToBuffer(PRICE_ONE, type(uint256).max);
+        _assertLps(PRICE_ONE, 0);
+        assertEq(quote.balanceOf(address(pool)), 0);
+        assertEq(vault.maxWithdraw(alice), 100 ether);
+        vm.prank(alice);
+        vault.withdraw(100 ether, alice, alice);
+        assertEq(quote.balanceOf(alice), initialBalance);
+        assertEq(vault.totalAssets(), 0);
     }
 
-    function test_moveFromBufferEarns() public onlyLiveFork {
+    function test_moveFromBufferEarns() public {
         uint256 wadAssets = 100 * WAD;
 
         vm.prank(alice);
         vault.deposit(wadAssets, alice);
 
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
-
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, wadAssets);
+        vault.moveFromBuffer(PRICE_ONE, wadAssets);
 
         uint256 aliceValueAfterMove = vault.convertToAssets(vault.balanceOf(alice));
-        assertLt(aliceValueAfterMove, wadAssets, "Alice's value didn't decrease due to fee");
+        assertEq(aliceValueAfterMove, wadAssets);
+        _borrow(50 ether);
 
-        vm.warp(block.timestamp + 12 hours);
+        vm.warp(vm.getBlockTimestamp() + 12 hours);
 
         pool.updateInterest();
 
@@ -73,7 +71,7 @@ contract VaultAjnaTest is VaultBaseTest {
         assertGt(aliceValueAfterInterest, aliceValueAfterMove, "Alice's value didn't increase due to interest");
     }
 
-    function test_multipleDepositEarners() public onlyLiveFork {
+    function test_multipleDepositEarners() public {
         uint256 wadAssets = 100 * WAD;
         uint256 warpTime = 16 hours;
 
@@ -82,19 +80,16 @@ contract VaultAjnaTest is VaultBaseTest {
 
         uint256 aliceShares = vault.balanceOf(alice);
         uint256 aliceValueBeforeMove = vault.convertToAssets(aliceShares);
-        uint256 expectedAliceFee = wmul(wadAssets, info.depositFeeRate(address(pool)));
 
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
-
-        // Move 90% of the new deposit from the buffer to the pool
         vm.startPrank(keeper);
-        vault.moveFromBuffer(htpIndex, Buffer(vault.buffer()).total());
+        vault.moveFromBuffer(PRICE_ONE, Buffer(vault.buffer()).total());
         vm.stopPrank();
 
         uint256 aliceValueAfterMove = vault.convertToAssets(aliceShares);
-        assertEq(aliceValueAfterMove, aliceValueBeforeMove - expectedAliceFee, "Alice's value didn't decrease by fee");
+        assertEq(aliceValueAfterMove, aliceValueBeforeMove);
+        _borrow(50 ether);
 
-        vm.warp(block.timestamp + warpTime);
+        vm.warp(vm.getBlockTimestamp() + warpTime);
         pool.updateInterest();
 
         uint256 aliceValueAfterInterest = vault.convertToAssets(aliceShares);
@@ -105,23 +100,18 @@ contract VaultAjnaTest is VaultBaseTest {
 
         uint256 bobValueBeforeMove = vault.convertToAssets(vault.balanceOf(bob));
         pool.updateInterest();
-        uint256 expectedBobFee = wmul(wadAssets, info.depositFeeRate(address(pool)));
 
         vm.startPrank(keeper);
-        vault.moveFromBuffer(htpIndex, Buffer(vault.buffer()).total());
+        vault.moveFromBuffer(PRICE_ONE, Buffer(vault.buffer()).total());
         vm.stopPrank();
 
         uint256 bobValueAfterMove = vault.convertToAssets(vault.balanceOf(bob));
         uint256 aliceValueAfterBobMove = vault.convertToAssets(aliceShares);
-        {
-            uint256 bobsShareOfFee = (expectedBobFee * vault.balanceOf(bob)) / vault.totalSupply();
-            assertEq(bobValueAfterMove, bobValueBeforeMove - bobsShareOfFee, "Bob's value didn't decrease by share of Bob's move fee");
-            uint256 alicesShareOfFee = (expectedBobFee * vault.balanceOf(alice)) / vault.totalSupply();
-            assertEq(aliceValueAfterBobMove, aliceValueAfterInterest - alicesShareOfFee, "Alice's value didn't decrease by share of Bob's move fee");
-        }
+        assertApproxEqAbs(bobValueAfterMove, bobValueBeforeMove, 1);
+        assertApproxEqAbs(aliceValueAfterBobMove, aliceValueAfterInterest, 1);
         uint256 totalAssetsBeforeInterest = vault.totalAssets();
 
-        vm.warp(block.timestamp + warpTime);
+        vm.warp(vm.getBlockTimestamp() + warpTime);
         pool.updateInterest();
 
         {
@@ -132,11 +122,11 @@ contract VaultAjnaTest is VaultBaseTest {
             assertApproxEqAbs(vault.convertToAssets(vault.balanceOf(bob)) - bobValueAfterMove, ((earnedInterest * vault.balanceOf(bob)) / vault.totalSupply()), 1, "Bob's earned interest didn't match his share of the total earned interest");
 
             assertGt(vault.convertToAssets(aliceShares), aliceValueAfterMove, "Alice's value didn't increase due to interest");
-            assertEq((vault.convertToAssets(aliceShares) - aliceValueAfterBobMove), ((earnedInterest * vault.balanceOf(alice)) / vault.totalSupply()), "Alice's earned interest didn't match her share of the total earned interest");
+            assertApproxEqAbs((vault.convertToAssets(aliceShares) - aliceValueAfterBobMove), ((earnedInterest * vault.balanceOf(alice)) / vault.totalSupply()), 1, "Alice's earned interest didn't match her share of the total earned interest");
         }
     }
 
-    function test_moveToBuffer() public onlyLiveFork {
+    function test_moveToBuffer() public {
         pool.updateInterest();
 
         uint256 newRatio = 1000; // 10%
@@ -144,19 +134,17 @@ contract VaultAjnaTest is VaultBaseTest {
         auth.setBufferRatio(newRatio);
 
         uint256 wadAssets = 100 * WAD;
-        uint256 warpTime = 14 days;
+        uint256 warpTime = 3 days;
 
         vm.prank(alice);
         vault.deposit(wadAssets, alice);
 
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
-
-        // Move 90% of the deposit from the pool to the buffer
         vm.startPrank(keeper);
-        vault.moveFromBuffer(htpIndex, _calculatePoolTarget(wadAssets));
+        vault.moveFromBuffer(PRICE_ONE, _calculatePoolTarget(wadAssets));
         vm.stopPrank();
 
-        vm.warp(block.timestamp + warpTime);
+        _borrow(50 ether);
+        vm.warp(vm.getBlockTimestamp() + warpTime);
         pool.updateInterest();
 
         // Over time the Pool earns interest, so need to refill the buffer to keep
@@ -170,89 +158,329 @@ contract VaultAjnaTest is VaultBaseTest {
         console.log("wadAssets                     ", wadAssets);
 
         vm.prank(keeper);
-        vault.moveToBuffer(htpIndex, amountToMove);
+        vault.moveToBuffer(PRICE_ONE, amountToMove);
 
         assertEq(Buffer(vault.buffer()).total(), targetForBuffer, "Buffer total didn't increase to target");
     }
 
-    function test_moveBetweenBucketsNoFee() public onlyLiveFork {
-        uint256 wadAssets = 100 * WAD;
-        uint256 warpTime = 14 days;
-
-        vm.prank(alice);
-        vault.deposit(wadAssets, alice);
-
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
-        uint256 lupIndex = info.priceToIndex(info.lup(address(pool)));
-
-        vm.startPrank(keeper);
-        vault.moveFromBuffer(htpIndex, _calculatePoolTarget(wadAssets));
-        vm.stopPrank();
-
-        vm.warp(block.timestamp + warpTime);
-        pool.updateInterest();
-
-        uint256 amtToMove = _calculatePoolTarget(vault.totalAssets()) / 2;
-        uint256 totalAssetsBeforeMove = vault.totalAssets();
-        uint256 htpBucketBeforeMove = vault.lpToValue(htpIndex);
-
-        vm.prank(keeper);
-        vault.move(htpIndex, lupIndex, amtToMove);
-        // No move fee since we're moving to a lower bucket (HTP -> LUP)
-        assertApproxEqAbs(vault.totalAssets(), totalAssetsBeforeMove, 1, "Total assets didn't stay the same");
-
-        assertEq(vault.lpToValue(htpIndex), htpBucketBeforeMove - amtToMove, "Should still have some in htp bucket");
-        assertGt(vault.lps(lupIndex), 0, "LUP Bucket should have lps");
-        assertApproxEqAbs(vault.lpToValue(lupIndex), amtToMove, 1, "LUP Bucket should have amount moved");
-
-        // buckets can be consolidated
-        vm.startPrank(keeper);
-        vault.move(htpIndex, lupIndex, vault.lpToValue(htpIndex));
-        vm.stopPrank();
-        assertEq(vault.lpToValue(htpIndex), 0, "Htp bucket should be empty");
-        assertGt(vault.lps(lupIndex), 0, "LUP Bucket should have lps");
-        assertEq(vault.lpToValue(lupIndex), vault.totalAssets() - buffer.total(), "LUP Bucket should have non-buffer amount");
+    function test_moveBetweenBucketsToHigherPrice() public {
+        _checkBucketMove(PRICE_ONE, PRICE_ONE - 1);
     }
 
-    function test_moveBetweenBucketsWithFee() public onlyLiveFork {
-        uint256 wadAssets = 100 * WAD;
-        uint256 warpTime = 14 days;
+    function test_moveBetweenBucketsToLowerPrice() public {
+        _checkBucketMove(PRICE_ONE, PRICE_ONE + 1);
+    }
 
+    function _checkBucketMove(uint256 from, uint256 to) internal {
         vm.prank(alice);
-        vault.deposit(wadAssets, alice);
-
-        uint256 htpIndex = info.priceToIndex(info.htp(address(pool)));
-        uint256 lupIndex = info.priceToIndex(info.lup(address(pool)));
+        vault.deposit(100 ether, alice);
 
         vm.startPrank(keeper);
-        vault.moveFromBuffer(lupIndex, _calculatePoolTarget(wadAssets));
+        vault.moveFromBuffer(from, 100 ether);
+        _assertLps(from, 100 ether);
+        vault.move(from, to, 50 ether);
+        _assertLps(from, 50 ether);
+        _assertLps(to, 50 ether);
+        assertEq(vault.lpToValue(from), 50 ether);
+        assertEq(vault.lpToValue(to), 50 ether);
+        assertEq(vault.totalAssets(), 100 ether);
+
+        vault.move(from, to, type(uint256).max);
         vm.stopPrank();
+        _assertLps(from, 0);
+        _assertLps(to, 100 ether);
+        assertEq(vault.lpToValue(from), 0);
+        assertEq(vault.lpToValue(to), 100 ether);
+        assertEq(vault.totalAssets(), 100 ether);
+        assertEq(vault.getBuckets().length, 1);
+    }
 
-        vm.warp(block.timestamp + warpTime);
-        pool.updateInterest();
-
-        uint256 amtToMove = _calculatePoolTarget(vault.totalAssets()) / 2;
-        uint256 totalAssetsBeforeMove = vault.totalAssets();
-        uint256 htpBucketBeforeMove = vault.lpToValue(lupIndex);
-
-        uint256 moveFee = wmul(amtToMove, info.depositFeeRate(address(pool)));
+    function test_markForWithdrawalPermissionsAndState() public {
+        vm.prank(alice);
+        vault.deposit(100 ether, alice);
+        vm.expectRevert(IPoolErrors.NoClaim.selector);
+        vm.prank(keeper);
+        vault.markForWithdrawal(PRICE_ONE);
 
         vm.prank(keeper);
-        vault.move(lupIndex, htpIndex, amtToMove);
-        // Moving from LUP -> HTP moves up so there is a fee
-        assertApproxEqAbs(vault.totalAssets(), totalAssetsBeforeMove - moveFee, 1, "Total assets didn't decrease by move fee");
+        vault.moveFromBuffer(PRICE_ONE, 100 ether);
+        vm.expectRevert(IVault.NotAuthorized.selector);
+        vm.prank(alice);
+        vault.markForWithdrawal(PRICE_ONE);
+        vm.expectRevert(IVault.NotAuthorized.selector);
+        vm.prank(swapper);
+        vault.markForWithdrawal(PRICE_ONE);
+        vm.expectRevert(IPoolErrors.LenderNotSender.selector);
+        vm.prank(keeper);
+        pool.markForWithdrawal(address(vault), PRICE_ONE);
 
-        assertApproxEqAbs(vault.lpToValue(lupIndex), htpBucketBeforeMove - amtToMove, 1, "Should still have some in lup bucket");
-        assertGt(vault.lps(htpIndex), 0, "HTP Bucket should have lps");
-        assertApproxEqAbs(vault.lpToValue(htpIndex), amtToMove - moveFee, 1, "HTP Bucket should have amount moved");
+        vm.prank(admin);
+        auth.pause();
+        vm.expectRevert(IVault.VaultPaused.selector);
+        vm.prank(admin);
+        vault.markForWithdrawal(PRICE_ONE);
+        vm.prank(admin);
+        auth.unpause();
 
-        // buckets can be consolidated
+        vm.expectEmit(true, true, true, true, address(pool));
+        emit IPoolEvents.MarkForWithdrawal(address(vault), PRICE_ONE, address(vault), 100 ether, 0);
+        vm.prank(keeper);
+        vault.markForWithdrawal(PRICE_ONE);
+        vm.expectRevert(IPoolErrors.AlreadyMarked.selector);
+        vm.prank(admin);
+        vault.markForWithdrawal(PRICE_ONE);
+        _assertLps(PRICE_ONE, 100 ether);
+        assertEq(IERC20(vault.asset()).balanceOf(address(pool)), 100 ether);
+        assertEq(buffer.total(), 0);
+    }
+
+    function test_forfeitPermissionsAndPayableMark() public {
+        assertEq(vault.maxForfeitWorth(), 0);
+        vm.expectRevert(IVault.NotAuthorized.selector);
+        vm.prank(keeper);
+        vault.setMaxForfeitWorth(100 ether);
+        vm.expectRevert(IVault.NotAuthorized.selector);
+        vm.prank(swapper);
+        vault.setMaxForfeitWorth(100 ether);
+        vm.expectEmit(false, false, false, true, address(vault));
+        emit IVault.MaxForfeitWorthSet(100 ether);
+        vm.prank(admin);
+        vault.setMaxForfeitWorth(100 ether);
+        assertEq(vault.maxForfeitWorth(), 100 ether);
+
+        _depositInPool();
+        vm.expectRevert(IPoolErrors.NoClaim.selector);
+        vm.prank(keeper);
+        vault.forfeitExit(PRICE_ONE);
+        vm.prank(keeper);
+        vault.markForWithdrawal(PRICE_ONE);
+        vm.expectRevert(IVault.NotAuthorized.selector);
+        vm.prank(alice);
+        vault.forfeitExit(PRICE_ONE);
+        vm.expectRevert(IVault.NotAuthorized.selector);
+        vm.prank(swapper);
+        vault.forfeitExit(PRICE_ONE);
+        vm.expectRevert(IPoolErrors.ExitStillPayable.selector);
+        vm.prank(admin);
+        vault.forfeitExit(PRICE_ONE);
+
+        vm.prank(admin);
+        auth.pause();
+        vm.expectRevert(IVault.VaultPaused.selector);
+        vm.prank(keeper);
+        vault.forfeitExit(PRICE_ONE);
+        _assertLps(PRICE_ONE, 100 ether);
+        assertEq(vault.totalAssets(), 100 ether);
+    }
+
+    function test_forfeitStandingCapCoversSeparateWaitingPositions() public {
+        uint256 amount = 9e11;
+        vm.prank(alice);
+        vault.deposit(WAD, alice);
         vm.startPrank(keeper);
-        vault.move(lupIndex, htpIndex, vault.lpToValue(lupIndex));
+        vault.moveFromBuffer(PRICE_ONE, amount);
+        vault.moveFromBuffer(PRICE_ONE + 1, amount);
         vm.stopPrank();
-        assertEq(vault.lpToValue(lupIndex), 0, "LUP bucket should be empty");
-        assertGt(vault.lps(htpIndex), 0, "HTP Bucket should have lps");
-        assertEq(vault.lpToValue(htpIndex), vault.totalAssets() - buffer.total(), "HTP Bucket should have non-buffer amount");
+        _borrow(amount);
+        vm.prank(bob);
+        pool.drawDebt(bob, amount, PRICE_ONE + 1, 300 ether, bytes32(0));
+
+        vm.prank(admin);
+        vault.setMaxForfeitWorth(amount);
+        vm.startPrank(keeper);
+        for (uint256 i = PRICE_ONE; i <= PRICE_ONE + 1; ++i) {
+            vault.markForWithdrawal(i);
+            _assertLps(i, amount);
+            assertEq(vault.lpToValue(i), amount);
+            (uint256 lp, uint256 worth) = pool.previewForfeitExit(address(vault), i);
+            assertEq(lp, amount);
+            assertEq(worth, 0);
+
+            vm.expectEmit(true, true, false, true, address(pool));
+            emit IPoolEvents.ExitForfeited(address(vault), i, amount, 0);
+            (lp, worth) = vault.forfeitExit(i);
+            assertEq(lp, amount);
+            assertEq(worth, 0);
+            _assertLps(i, 0);
+            assertEq(vault.lpToValue(i), 0);
+            assertEq(vault.maxForfeitWorth(), amount);
+        }
+        vm.stopPrank();
+        assertEq(vault.getBuckets().length, 0);
+        assertEq(vault.totalAssets(), WAD - 2 * amount);
+        assertEq(vault.totalSupply(), WAD);
+        assertEq(buffer.total(), WAD - 2 * amount);
+        assertEq(vault.bufferLps(), buffer.Mana());
+        assertEq(vault.removedCollateralValue(), 0);
+        assertEq(vault.maxMint(alice), type(uint256).max);
+    }
+
+    function test_forfeitFundsCollateralWithoutBurning() public {
+        _setUpVault(18, 6);
+        uint256 unit = pool.collateralScale();
+        vm.prank(alice);
+        vault.deposit(unit - 1, alice);
+        vm.prank(keeper);
+        vault.moveFromBuffer(PRICE_ONE, unit - 1);
+        _borrow(unit - 1);
+        vm.prank(keeper);
+        vault.markForWithdrawal(PRICE_ONE);
+        _addCollateral(PRICE_ONE, unit);
+        (,,, uint256 head,,,) = pool.lenderExit(PRICE_ONE, address(vault));
+        assertEq(head, 0);
+
+        vm.warp(vm.getBlockTimestamp() + 1 days);
+        uint256 cap = vault.lpToValue(PRICE_ONE);
+        assertGe(cap, unit);
+        vm.prank(admin);
+        vault.setMaxForfeitWorth(cap);
+        vm.prank(keeper);
+        (uint256 lp, uint256 worth) = vault.forfeitExit(PRICE_ONE);
+        assertEq(lp, 0);
+        assertEq(worth, 0);
+        _assertLps(PRICE_ONE, unit - 1);
+        assertEq(vault.getBuckets()[0], PRICE_ONE);
+        (bool marked,,, uint256 fundedHead,,,) = pool.lenderExit(PRICE_ONE, address(vault));
+        assertTrue(marked);
+        assertGt(fundedHead, head);
+        (, uint256 collateral) = info.lenderExitClaimable(address(pool), PRICE_ONE, address(vault));
+        assertEq(collateral, unit);
+        assertEq(buffer.total(), 0);
+        assertEq(vault.removedCollateralValue(), 0);
+        vm.expectRevert(IPoolErrors.ExitStillPayable.selector);
+        vm.prank(keeper);
+        vault.forfeitExit(PRICE_ONE);
+        _recover(swapper, PRICE_ONE, type(uint256).max);
+        assertEq(IERC20(pool.collateralAddress()).balanceOf(swapper), 1);
+    }
+
+    function test_forfeitPoolCapBoundsTerminalWorth() public {
+        _setUpVault(18, 6);
+        vm.prank(alice);
+        vault.deposit(1_000_001, alice);
+        vm.prank(keeper);
+        vault.moveFromBuffer(PRICE_ONE, 1_000_001);
+        vm.startPrank(alice);
+        IERC20(vault.asset()).approve(address(pool), 1);
+        pool.addQuoteToken(1, PRICE_ONE, block.timestamp);
+        vm.stopPrank();
+
+        bytes32 principal = _borrow(1_000_000);
+        vm.startPrank(bob);
+        (, bytes32 called) = pool.drawDebt(bob, 1, PRICE_ONE, WAD, bytes32(0));
+        (, bytes32 repaid) = pool.drawDebt(bob, 1, PRICE_ONE, WAD, bytes32(0));
+        IERC20(vault.asset()).approve(address(pool), type(uint256).max);
+        vm.stopPrank();
+        vm.startPrank(alice);
+        pool.markForWithdrawal(alice, PRICE_ONE);
+        pool.forfeitExit(PRICE_ONE, 0);
+        vm.stopPrank();
+        vm.prank(bob);
+        pool.repayDebt(bob, type(uint256).max, 0, bob, PRICE_ONE, principal);
+        vm.startPrank(keeper);
+        vault.markForWithdrawal(PRICE_ONE);
+        vault.moveToBuffer(PRICE_ONE, type(uint256).max);
+        vm.stopPrank();
+        _assertLps(PRICE_ONE, 1);
+
+        vm.warp(vm.getBlockTimestamp() + 8 days);
+        pool.callLoan(called);
+        vm.prank(bob);
+        pool.repayDebt(bob, type(uint256).max, 0, bob, PRICE_ONE, repaid);
+        (uint256 lp, uint256 worth) = pool.previewForfeitExit(address(vault), PRICE_ONE);
+        assertEq(lp, 1);
+        assertEq(worth, 1e12 + 1);
+        assertLt(vault.lpToValue(PRICE_ONE), worth);
+
+        vm.prank(admin);
+        vault.setMaxForfeitWorth(worth - 1);
+        vm.expectRevert(IPoolErrors.InvalidAmount.selector);
+        vm.prank(keeper);
+        vault.forfeitExit(PRICE_ONE);
+        _assertLps(PRICE_ONE, 1);
+
+        vm.startPrank(admin);
+        vault.setMaxForfeitWorth(worth);
+        (uint256 burned, uint256 released) = vault.forfeitExit(PRICE_ONE);
+        vm.stopPrank();
+        assertEq(burned, lp);
+        assertEq(released, worth);
+        _assertLps(PRICE_ONE, 0);
+        assertEq(vault.totalAssets(), 1_000_000);
+        assertEq(buffer.total(), 1_000_000);
+    }
+
+    function test_directRemovalLimitedByUnlentQuote() public {
+        _depositInPool();
+        _borrow(60 ether);
+        vm.expectEmit(true, true, false, true, address(vault));
+        emit IVault.MoveToBuffer(keeper, address(pool), PRICE_ONE, 40 ether);
+        vm.prank(keeper);
+        vault.moveToBuffer(PRICE_ONE, type(uint256).max);
+        _assertLps(PRICE_ONE, 60 ether);
+        (bool marked,,,,,,) = pool.lenderExit(PRICE_ONE, address(vault));
+        assertFalse(marked);
+        assertEq(buffer.total(), 40 ether);
+        assertEq(vault.maxWithdraw(alice), 40 ether);
+        assertEq(vault.totalAssets(), 100 ether);
+    }
+
+    function test_delayedFundingAndPartialQuoteClaim() public {
+        _depositInPool();
+        _borrow(100 ether);
+        vm.prank(keeper);
+        vault.markForWithdrawal(PRICE_ONE);
+        _assertLps(PRICE_ONE, 100 ether);
+        vm.expectRevert(IPoolErrors.InsufficientLiquidity.selector);
+        vm.prank(keeper);
+        vault.moveToBuffer(PRICE_ONE, type(uint256).max);
+
+        vm.startPrank(alice);
+        IERC20(vault.asset()).approve(address(pool), 100 ether);
+        pool.addQuoteToken(40 ether, PRICE_ONE, vm.getBlockTimestamp());
+        vm.stopPrank();
+        _assertLps(PRICE_ONE, 100 ether);
+        assertEq(vault.lpToValue(PRICE_ONE), 100 ether);
+        vm.expectEmit(true, true, false, true, address(vault));
+        emit IVault.MoveToBuffer(keeper, address(pool), PRICE_ONE, 40 ether);
+        vm.prank(keeper);
+        vault.moveToBuffer(PRICE_ONE, type(uint256).max);
+        _assertLps(PRICE_ONE, 60 ether);
+        assertEq(buffer.total(), 40 ether);
+        assertEq(vault.bufferLps(), 40 ether);
+        assertEq(vault.totalAssets(), 100 ether);
+        (bool marked,,,,,,) = pool.lenderExit(PRICE_ONE, address(vault));
+        assertTrue(marked);
+
+        vm.prank(alice);
+        pool.addQuoteToken(60 ether, PRICE_ONE, vm.getBlockTimestamp());
+        _assertLps(PRICE_ONE, 60 ether);
+        vm.prank(admin);
+        vault.moveToBuffer(PRICE_ONE, type(uint256).max);
+        _assertLps(PRICE_ONE, 0);
+        assertEq(buffer.total(), 100 ether);
+        assertEq(vault.getBuckets().length, 0);
+        (marked,,,,,,) = pool.lenderExit(PRICE_ONE, address(vault));
+        assertFalse(marked);
+    }
+
+    function test_userOperationsLeavePositionUnmarked() public {
+        vm.prank(alice);
+        vault.deposit(100 ether, alice);
+        vm.prank(keeper);
+        vault.moveFromBuffer(PRICE_ONE, 80 ether);
+        vm.startPrank(alice);
+        vault.deposit(5 ether, alice);
+        vault.mint(5 ether, alice);
+        vault.withdraw(10 ether, alice, alice);
+        vault.redeem(20 ether, alice, alice);
+        vm.expectRevert(abi.encodeWithSelector(ERC4626.ERC4626ExceededMaxWithdraw.selector, alice, 1, 0));
+        vault.withdraw(1, alice, alice);
+        vm.stopPrank();
+        (bool marked,,,,,,) = pool.lenderExit(PRICE_ONE, address(vault));
+        assertFalse(marked);
+        _assertLps(PRICE_ONE, 80 ether);
+        assertEq(buffer.total(), 0);
     }
 
     function test_fail_moveFromBuffer_paused() public {
@@ -285,18 +513,16 @@ contract VaultAjnaTest is VaultBaseTest {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
 
-        uint256 htpIndex = liveFork ? info.priceToIndex(info.htp(address(pool))) : 2550;
-
         // First setup some funds in a bucket
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE, 50 ether);
 
         // Keeper should be able to call move
         vm.prank(keeper);
-        vault.move(htpIndex, htpIndex + 100, 10 ether);
+        vault.move(PRICE_ONE, PRICE_ONE + 100, 10 ether);
 
         // Verify the move worked
-        assertTrue(vault.lps(htpIndex + 100) > 0, "Move should have created LPs in destination bucket");
+        assertTrue(vault.lps(PRICE_ONE + 100) > 0, "Move should have created LPs in destination bucket");
     }
 
     function test_admin_canCallMove() public {
@@ -304,17 +530,15 @@ contract VaultAjnaTest is VaultBaseTest {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
 
-        uint256 htpIndex = liveFork ? info.priceToIndex(info.htp(address(pool))) : 2550;
-
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE, 50 ether);
 
         // Admin should be able to call move
         vm.prank(admin);
-        vault.move(htpIndex, htpIndex + 100, 10 ether);
+        vault.move(PRICE_ONE, PRICE_ONE + 100, 10 ether);
 
         // Verify the move worked
-        assertTrue(vault.lps(htpIndex + 100) > 0, "Admin move should have worked");
+        assertTrue(vault.lps(PRICE_ONE + 100) > 0, "Admin move should have worked");
     }
 
     function test_keeper_canCallMoveFromBuffer() public {
@@ -322,14 +546,12 @@ contract VaultAjnaTest is VaultBaseTest {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
 
-        uint256 htpIndex = liveFork ? info.priceToIndex(info.htp(address(pool))) : 2550;
-
         // Keeper should be able to call moveFromBuffer
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE, 50 ether);
 
         // Verify the move worked
-        assertTrue(vault.lps(htpIndex) > 0, "MoveFromBuffer should have created LPs in bucket");
+        assertTrue(vault.lps(PRICE_ONE) > 0, "MoveFromBuffer should have created LPs in bucket");
         assertTrue(vault.bufferLps() < 100 ether, "Buffer LPs should have decreased");
     }
 
@@ -338,14 +560,12 @@ contract VaultAjnaTest is VaultBaseTest {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
 
-        uint256 htpIndex = liveFork ? info.priceToIndex(info.htp(address(pool))) : 2550;
-
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE, 50 ether);
 
         // Only admin/keeper should be able to call moveToBuffer
         vm.prank(keeper);
-        vault.moveToBuffer(htpIndex, 10 ether);
+        vault.moveToBuffer(PRICE_ONE, 10 ether);
 
         // Verify the move worked
         assertTrue(vault.bufferLps() > 0, "MoveToBuffer should have increased buffer LPs");
@@ -356,15 +576,13 @@ contract VaultAjnaTest is VaultBaseTest {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
 
-        uint256 htpIndex = liveFork ? info.priceToIndex(info.htp(address(pool))) : 2550;
-
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE, 50 ether);
 
         // Non-keeper, non-admin should not be able to call move
         vm.expectRevert(abi.encodeWithSelector(IVault.NotAuthorized.selector));
         vm.prank(bob);
-        vault.move(htpIndex, htpIndex + 100, 10 ether);
+        vault.move(PRICE_ONE, PRICE_ONE + 100, 10 ether);
     }
 
     function test_fail_nonKeeper_cannotCallMoveFromBuffer() public {
@@ -372,12 +590,10 @@ contract VaultAjnaTest is VaultBaseTest {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
 
-        uint256 htpIndex = liveFork ? info.priceToIndex(info.htp(address(pool))) : 2550;
-
         // Non-keeper should not be able to call moveFromBuffer
         vm.expectRevert(abi.encodeWithSelector(IVault.NotAuthorized.selector));
         vm.prank(bob);
-        vault.moveFromBuffer(htpIndex, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE, 50 ether);
     }
 
     function test_fail_admin_cannotCallMoveFromBuffer() public {
@@ -385,12 +601,10 @@ contract VaultAjnaTest is VaultBaseTest {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
 
-        uint256 htpIndex = liveFork ? info.priceToIndex(info.htp(address(pool))) : 2550;
-
         // Admin should not be able to call moveFromBuffer (only keepers)
         vm.expectRevert(abi.encodeWithSelector(IVault.NotAuthorized.selector));
         vm.prank(admin);
-        vault.moveFromBuffer(htpIndex, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE, 50 ether);
     }
 
     function test_removedKeeper_cannotCallMove() public {
@@ -398,15 +612,13 @@ contract VaultAjnaTest is VaultBaseTest {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
 
-        uint256 htpIndex = liveFork ? info.priceToIndex(info.htp(address(pool))) : 2550;
-
         // Setup initial bucket
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE, 50 ether);
 
         // Verify bob can call move
         vm.prank(keeper);
-        vault.move(htpIndex, htpIndex + 100, 5 ether);
+        vault.move(PRICE_ONE, PRICE_ONE + 100, 5 ether);
 
         // Remove keeper
         vm.prank(admin);
@@ -415,7 +627,7 @@ contract VaultAjnaTest is VaultBaseTest {
         // Keeper should no longer be able to call move
         vm.expectRevert(abi.encodeWithSelector(IVault.NotAuthorized.selector));
         vm.prank(keeper);
-        vault.move(htpIndex, htpIndex + 200, 5 ether);
+        vault.move(PRICE_ONE, PRICE_ONE + 200, 5 ether);
     }
 
     function test_removedKeeper_cannotCallMoveFromBuffer() public {
@@ -423,11 +635,9 @@ contract VaultAjnaTest is VaultBaseTest {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
 
-        uint256 htpIndex = liveFork ? info.priceToIndex(info.htp(address(pool))) : 2550;
-
         // Verify bob can call moveFromBuffer
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 20 ether);
+        vault.moveFromBuffer(PRICE_ONE, 20 ether);
 
         // Remove keeper
         vm.prank(admin);
@@ -436,15 +646,13 @@ contract VaultAjnaTest is VaultBaseTest {
         // Keeper should no longer be able to call moveFromBuffer
         vm.expectRevert(abi.encodeWithSelector(IVault.NotAuthorized.selector));
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex + 100, 20 ether);
+        vault.moveFromBuffer(PRICE_ONE + 100, 20 ether);
     }
 
     function test_multipleKeepers_canAllCallFunctions() public {
         // Setup: deposit funds
         vm.prank(alice);
         vault.deposit(200 ether, alice);
-
-        uint256 htpIndex = liveFork ? info.priceToIndex(info.htp(address(pool))) : 2550;
 
         // Add multiple keepers
         vm.startPrank(admin);
@@ -454,23 +662,23 @@ contract VaultAjnaTest is VaultBaseTest {
 
         // Both keepers should be able to call moveFromBuffer
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE, 50 ether);
 
         vm.prank(bob);
-        vault.moveFromBuffer(htpIndex + 100, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE + 100, 50 ether);
 
         // Both keepers should be able to call move
         vm.prank(keeper);
-        vault.move(htpIndex, htpIndex + 200, 10 ether);
+        vault.move(PRICE_ONE, PRICE_ONE + 200, 10 ether);
 
         vm.prank(bob);
-        vault.move(htpIndex + 100, htpIndex + 300, 10 ether);
+        vault.move(PRICE_ONE + 100, PRICE_ONE + 300, 10 ether);
 
         // Verify all operations worked
-        assertTrue(vault.lps(htpIndex) > 0, "Keeper's moveFromBuffer should have worked");
-        assertTrue(vault.lps(htpIndex + 100) > 0, "Bob's moveFromBuffer should have worked");
-        assertTrue(vault.lps(htpIndex + 200) > 0, "Keeper's move should have worked");
-        assertTrue(vault.lps(htpIndex + 300) > 0, "Bob's move should have worked");
+        assertTrue(vault.lps(PRICE_ONE) > 0, "Keeper's moveFromBuffer should have worked");
+        assertTrue(vault.lps(PRICE_ONE + 100) > 0, "Bob's moveFromBuffer should have worked");
+        assertTrue(vault.lps(PRICE_ONE + 200) > 0, "Keeper's move should have worked");
+        assertTrue(vault.lps(PRICE_ONE + 300) > 0, "Bob's move should have worked");
     }
 
     function test_fail_nonAuthUser_cannotCallMoveToBuffer() public {
@@ -478,15 +686,13 @@ contract VaultAjnaTest is VaultBaseTest {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
 
-        uint256 htpIndex = liveFork ? info.priceToIndex(info.htp(address(pool))) : 2550;
-
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE, 50 ether);
 
         // Non-admin, non-keeper (bob) should not be able to call moveToBuffer
         vm.expectRevert(abi.encodeWithSelector(IVault.NotAuthorized.selector));
         vm.prank(bob);
-        vault.moveToBuffer(htpIndex, 10 ether);
+        vault.moveToBuffer(PRICE_ONE, 10 ether);
     }
 
     function test_admin_canCallMoveToBuffer() public {
@@ -494,138 +700,155 @@ contract VaultAjnaTest is VaultBaseTest {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
 
-        uint256 htpIndex = liveFork ? info.priceToIndex(info.htp(address(pool))) : 2550;
-
         vm.prank(keeper);
-        vault.moveFromBuffer(htpIndex, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE, 50 ether);
 
         // Admin should be able to call moveToBuffer
         vm.prank(admin);
-        vault.moveToBuffer(htpIndex, 10 ether);
+        vault.moveToBuffer(PRICE_ONE, 10 ether);
 
         // Verify the move worked
         assertTrue(vault.bufferLps() > 0, "Admin moveToBuffer should have increased buffer LPs");
     }
 
-    // TEST FOR lpToValue POOL CHECK FUNCTIONALITY
-    function test_lpToValue_usesPoolLpsWhenLower() public {
-        // Setup: deposit funds and move to bucket
-        vm.prank(alice);
-        vault.deposit(100 ether, alice);
-
-        uint256 testBucket = 4000;
-
-        // Move funds to create bucket with LPs
+    function test_onlyLiveWorthAccruesInterestWhileMarked() public {
+        _depositInPool();
+        _borrow(60 ether);
         vm.prank(keeper);
-        vault.moveFromBuffer(testBucket, 50 ether);
-
-        uint256 originalLps = vault.lps(testBucket);
-        assertGt(originalLps, 0, "Should have LPs in bucket");
-
-        // Get the original lpToValue (before mocking)
-        uint256 originalValue = vault.lpToValue(testBucket);
-        assertGt(originalValue, 0, "Original value should be greater than 0");
-
-        // Mock the pool to return fewer LPs (50% of original)
-        uint256 poolReportedLps = originalLps / 2;
-        _mockLenderInfo(testBucket, poolReportedLps);
-
-        // Call lpToValue - it should now use the lower LP count from the pool
-        uint256 valueWithFewerLps = vault.lpToValue(testBucket);
-
-        // The value should be less than the original value since we're using fewer LPs
-        assertLt(valueWithFewerLps, originalValue, "Value with fewer LPs should be lower than original");
-
-        // The value should be approximately half of the original (allowing for rounding)
-        assertApproxEqAbs(valueWithFewerLps, originalValue / 2, originalValue / 100, "Value should be approximately half");
+        vault.markForWithdrawal(PRICE_ONE);
+        vm.warp(vm.getBlockTimestamp() + 1 days);
+        (,, uint256 liveLp, uint256 liveWorth, uint256 fundedWorth) =
+            info.lenderPosition(address(pool), PRICE_ONE, address(vault));
+        _assertLps(PRICE_ONE, 100 ether);
+        assertEq(liveLp, 60 ether);
+        assertGt(liveWorth, 60 ether);
+        assertEq(fundedWorth, 40 ether);
+        assertEq(vault.lpToValue(PRICE_ONE), liveWorth + fundedWorth);
+        assertEq(vault.totalAssets(), liveWorth + fundedWorth);
     }
 
-    function test_lpToValue_usesTrackedLpsWhenPoolHasMore() public {
-        // Setup: deposit funds and move to bucket
+    function test_markedPositionStopsEarningWhileBorrowerDebtGrows() public {
         vm.prank(alice);
-        vault.deposit(100 ether, alice);
-
-        uint256 testBucket = 4000;
-
-        // Move funds to create bucket with LPs
+        vault.deposit(300 ether, alice);
         vm.prank(keeper);
-        vault.moveFromBuffer(testBucket, 50 ether);
+        vault.moveFromBuffer(PRICE_ONE, 300 ether);
+        bytes32 loanId = _borrow(280 ether);
+        vm.prank(keeper);
+        vault.markForWithdrawal(PRICE_ONE);
 
-        uint256 originalLps = vault.lps(testBucket);
-        assertGt(originalLps, 0, "Should have LPs in bucket");
+        vm.warp(vm.getBlockTimestamp() + 365 days);
+        (uint256 stop,) = pool.loanStop(loanId);
+        assertGt(stop, 0);
+        assertGt(info.inflatorAt(address(pool), vm.getBlockTimestamp()), stop);
+        (uint256 deposit, uint256 debt,,) = info.bucketUtilization(address(pool), PRICE_ONE);
+        assertGt(debt, 300 ether);
+        uint256 assets = vault.totalAssets();
+        assertGt(assets, 300 ether);
+        assertLe(assets, 20 ether + 300 ether * 98 / 100);
 
-        // Get the original lpToValue
-        uint256 originalValue = vault.lpToValue(testBucket);
-        assertGt(originalValue, 0, "Original value should be greater than 0");
+        vm.warp(vm.getBlockTimestamp() + 1 days);
+        (, uint256 laterDebt,,) = info.bucketUtilization(address(pool), PRICE_ONE);
+        assertGt(laterDebt, debt);
+        assertEq(vault.lpToValue(PRICE_ONE), assets);
+        assertEq(vault.totalAssets(), assets);
+        assertEq(vault.maxWithdraw(alice), 0);
 
-        // Mock the pool to return MORE LPs (150% of tracked)
-        uint256 poolReportedLps = (originalLps * 150) / 100;
-        _mockLenderInfo(testBucket, poolReportedLps);
-
-        // Call lpToValue - it should still use our tracked LPs (the lower value)
-        uint256 valueAfterMock = vault.lpToValue(testBucket);
-
-        // The value should remain the same since we use the minimum
-        assertEq(valueAfterMock, originalValue, "Value should remain the same when pool reports more LPs");
+        vm.prank(keeper);
+        (, uint256 lenderCollateral, uint256 callerCollateral,) = pool.callLoan(loanId);
+        assertEq(lenderCollateral, deposit);
+        assertEq(callerCollateral, 300 ether * 2 / 100);
+        assertEq(IERC20(pool.collateralAddress()).balanceOf(keeper), callerCollateral);
+        (uint256 quote, uint256 collateral) = info.lenderExitClaimable(address(pool), PRICE_ONE, address(vault));
+        assertEq(quote, 20 ether);
+        assertEq(collateral, lenderCollateral);
+        assertEq(vault.totalAssets(), quote + collateral);
+        _assertLps(PRICE_ONE, 300 ether);
+        assertEq(buffer.total(), 0);
     }
 
-    function test_lpToValue_handlesZeroPoolLps() public {
-        // Setup: deposit funds and move to bucket
+    function _depositInPool() internal {
         vm.prank(alice);
         vault.deposit(100 ether, alice);
-
-        uint256 testBucket = 4000;
-
-        // Move funds to create bucket with LPs
+        _assertLps(PRICE_ONE, 0);
         vm.prank(keeper);
-        vault.moveFromBuffer(testBucket, 50 ether);
-
-        uint256 originalLps = vault.lps(testBucket);
-        assertGt(originalLps, 0, "Should have LPs in bucket");
-
-        // Mock the pool to return 0 LPs (complete drain scenario)
-        _mockLenderInfo(testBucket, 0);
-
-        // Call lpToValue - it should return 0 since pool has no LPs
-        uint256 valueWithZeroLps = vault.lpToValue(testBucket);
-
-        // The value should be 0 since pool reports 0 LPs
-        assertEq(valueWithZeroLps, 0, "Value should be 0 when pool reports 0 LPs");
+        vault.moveFromBuffer(PRICE_ONE, 100 ether);
+        _assertLps(PRICE_ONE, 100 ether);
     }
 
-    function testFuzz_lpToValue_alwaysUsesMinimum(uint256 reductionPercent) public {
-        // Bound the reduction percentage to 0-200% (0 = total drain, 100 = same, 200 = double)
-        reductionPercent = bound(reductionPercent, 0, 200);
+    function test_fullyFundedPositionRetainsValue() public {
+        _depositInPool();
+        assertEq(vault.lpToValue(PRICE_ONE), 100 ether);
+        vm.prank(admin);
+        vault.markForWithdrawal(PRICE_ONE);
 
-        // Setup: deposit funds and move to bucket
-        vm.prank(alice);
-        vault.deposit(100 ether, alice);
+        (uint256 lp, bool marked, uint256 liveLp, uint256 liveWorth, uint256 fundedWorth) =
+            info.lenderPosition(address(pool), PRICE_ONE, address(vault));
+        assertTrue(marked);
+        assertEq(lp, 100 ether);
+        assertEq(liveLp, 0);
+        assertEq(liveWorth, 0);
+        assertEq(fundedWorth, 100 ether);
+        (uint256 bucketLp,,) = pool.bucketInfo(PRICE_ONE);
+        assertEq(bucketLp, 0);
+        _assertLps(PRICE_ONE, 100 ether);
+        assertEq(vault.getBuckets()[0], PRICE_ONE);
+        assertEq(vault.lpToValue(PRICE_ONE), 100 ether);
+        assertEq(vault.totalAssets(), 100 ether);
+        assertEq(buffer.total(), 0);
+        assertEq(info.availableQuoteTokenAmount(address(pool)), 0);
+        assertEq(vault.maxWithdraw(alice), 0);
+        assertEq(vault.previewRedeem(vault.balanceOf(alice)), 100 ether);
 
-        uint256 testBucket = 4000;
+        vm.prank(admin);
+        auth.pause();
+        assertEq(vault.previewRedeem(vault.balanceOf(alice)), 100 ether);
+        assertEq(vault.maxRedeem(alice), 0);
+        assertEq(vault.totalAssets(), 100 ether);
+    }
 
-        // Move funds to create bucket with LPs
+    function testFuzz_thirdPartyFundingPreservesLenderLp(uint256 borrowed) public {
+        _depositInPool();
+        borrowed = bound(borrowed, 1 ether, 99 ether);
+        bytes32 loanId = _borrow(borrowed);
         vm.prank(keeper);
-        vault.moveFromBuffer(testBucket, 50 ether);
+        vault.markForWithdrawal(PRICE_ONE);
+        _assertLps(PRICE_ONE, 100 ether);
+        (,, uint256 liveLp, uint256 liveWorth, uint256 fundedWorth) =
+            info.lenderPosition(address(pool), PRICE_ONE, address(vault));
+        assertEq(liveLp, borrowed);
+        assertEq(liveWorth, borrowed);
+        assertEq(fundedWorth, 100 ether - borrowed);
+        assertEq(vault.lpToValue(PRICE_ONE), 100 ether);
+        assertEq(vault.totalAssets(), 100 ether);
 
-        uint256 trackedLps = vault.lps(testBucket);
-        assertGt(trackedLps, 0, "Should have LPs in bucket");
+        vm.startPrank(bob);
+        IERC20(vault.asset()).approve(address(pool), type(uint256).max);
+        pool.repayDebt(bob, type(uint256).max, 0, bob, PRICE_ONE, loanId);
+        vm.stopPrank();
+        _assertLps(PRICE_ONE, 100 ether);
+        (,, liveLp, liveWorth, fundedWorth) = info.lenderPosition(address(pool), PRICE_ONE, address(vault));
+        assertEq(liveLp, 0);
+        assertEq(liveWorth, 0);
+        assertEq(fundedWorth, 100 ether);
+        assertEq(vault.lpToValue(PRICE_ONE), 100 ether);
 
-        // Get the original value for reference
-        uint256 originalValue = vault.lpToValue(testBucket);
+        vm.prank(keeper);
+        vault.moveToBuffer(PRICE_ONE, borrowed);
+        _assertLps(PRICE_ONE, 100 ether);
+        (,, liveLp, liveWorth, fundedWorth) = info.lenderPosition(address(pool), PRICE_ONE, address(vault));
+        assertEq(liveLp, 0);
+        assertEq(liveWorth, 0);
+        assertEq(fundedWorth, 100 ether - borrowed);
+        assertEq(vault.lpToValue(PRICE_ONE), fundedWorth);
+        assertEq(buffer.total(), borrowed);
+        assertEq(vault.totalAssets(), 100 ether);
 
-        // Mock the pool to return a percentage of original LPs
-        uint256 poolReportedLps = (trackedLps * reductionPercent) / 100;
-        _mockLenderInfo(testBucket, poolReportedLps);
-
-        // Call lpToValue
-        uint256 actualValue = vault.lpToValue(testBucket);
-
-        // If pool reports fewer LPs, value should be proportionally less
-        if (poolReportedLps < trackedLps) {
-            assertLt(actualValue, originalValue, "Value should be less when pool reports fewer LPs");
-        } else {
-            // If pool reports same or more LPs, value should stay the same
-            assertEq(actualValue, originalValue, "Value should stay same when pool reports same or more LPs");
-        }
+        vm.prank(admin);
+        vault.moveToBuffer(PRICE_ONE, type(uint256).max);
+        _assertLps(PRICE_ONE, 0);
+        assertEq(vault.getBuckets().length, 0);
+        assertEq(vault.lpToValue(PRICE_ONE), 0);
+        assertEq(buffer.total(), 100 ether);
+        assertEq(vault.totalAssets(), 100 ether);
     }
 }
